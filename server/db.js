@@ -68,6 +68,22 @@ db.exec(`
     details TEXT,
     created_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS admin_sessions (
+    id TEXT PRIMARY KEY,
+    admin_username TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_active_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS admin_login_attempts (
+    attempt_key TEXT PRIMARY KEY,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    first_attempt_at INTEGER NOT NULL,
+    locked_until INTEGER NOT NULL DEFAULT 0
+  );
 `);
 
 // Safe column migrations for existing databases
@@ -100,6 +116,83 @@ export function getAdminAuditLogs(limit = 100) {
     ORDER BY created_at DESC
     LIMIT ?
   `).all(limit);
+}
+
+export function createAdminSession({ id, adminUsername, expiresAt }) {
+  const now = Date.now();
+  db.prepare(`
+    INSERT INTO admin_sessions (id, admin_username, created_at, last_active_at, expires_at, revoked)
+    VALUES (?, ?, ?, ?, ?, 0)
+  `).run(id, adminUsername, now, now, expiresAt);
+}
+
+export function getAdminSession(id) {
+  return db.prepare(`
+    SELECT id, admin_username AS adminUsername, created_at AS createdAt,
+           last_active_at AS lastActiveAt, expires_at AS expiresAt, revoked
+    FROM admin_sessions WHERE id = ?
+  `).get(id) || null;
+}
+
+export function touchAdminSession(id) {
+  db.prepare(`UPDATE admin_sessions SET last_active_at = ? WHERE id = ?`).run(Date.now(), id);
+}
+
+export function revokeAdminSession(id) {
+  db.prepare(`UPDATE admin_sessions SET revoked = 1 WHERE id = ?`).run(id);
+}
+
+export function revokeAllAdminSessions() {
+  db.prepare(`UPDATE admin_sessions SET revoked = 1`).run();
+}
+
+export function getLoginAttemptState(attemptKey) {
+  const row = db.prepare(`
+    SELECT attempts, first_attempt_at AS firstAttemptAt, locked_until AS lockedUntil
+    FROM admin_login_attempts WHERE attempt_key = ?
+  `).get(attemptKey);
+  if (!row) return { attempts: 0, lockedUntil: 0, isLocked: false };
+  const now = Date.now();
+  if (row.lockedUntil > now) {
+    return { ...row, isLocked: true };
+  }
+  return { ...row, isLocked: false };
+}
+
+export function recordFailedLoginAttempt(
+  attemptKey,
+  maxAttempts = 5,
+  windowMs = 15 * 60 * 1000,
+  lockMs = 15 * 60 * 1000
+) {
+  const now = Date.now();
+  const existing = db.prepare(`
+    SELECT attempts, first_attempt_at AS firstAttemptAt, locked_until AS lockedUntil
+    FROM admin_login_attempts WHERE attempt_key = ?
+  `).get(attemptKey);
+
+  let attempts = 1;
+  let firstAttemptAt = now;
+  if (existing && now - existing.firstAttemptAt <= windowMs && existing.lockedUntil <= now) {
+    attempts = existing.attempts + 1;
+    firstAttemptAt = existing.firstAttemptAt;
+  }
+
+  const lockedUntil = attempts >= maxAttempts ? now + lockMs : 0;
+  db.prepare(`
+    INSERT INTO admin_login_attempts (attempt_key, attempts, first_attempt_at, locked_until)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(attempt_key) DO UPDATE SET
+      attempts = excluded.attempts,
+      first_attempt_at = excluded.first_attempt_at,
+      locked_until = excluded.locked_until
+  `).run(attemptKey, attempts, firstAttemptAt, lockedUntil);
+
+  return { attempts, maxAttempts, lockedUntil, isLocked: lockedUntil > now };
+}
+
+export function clearLoginAttempts(attemptKey) {
+  db.prepare(`DELETE FROM admin_login_attempts WHERE attempt_key = ?`).run(attemptKey);
 }
 
 export function getAdminConfig(key) {

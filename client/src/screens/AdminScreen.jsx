@@ -34,7 +34,6 @@ import { COLOR_META } from '@shared/ludoEngine';
 import AvatarBadge from '../components/AvatarBadge';
 import { soundManager } from '../utils/soundManager';
 
-const ADMIN_TOKEN_KEY = 'ludo_royale_admin_token';
 const PAGE_SIZE = 8;
 
 async function adminFetch(path, token, options = {}) {
@@ -55,13 +54,7 @@ async function adminFetch(path, token, options = {}) {
   return data;
 }
 
-export default function AdminScreen() {
-  const [adminToken, setAdminToken] = useState(() => localStorage.getItem(ADMIN_TOKEN_KEY) || '');
-  const [adminName, setAdminName] = useState('AMAN');
-  const [passcode, setPasscode] = useState('');
-  const [authError, setAuthError] = useState('');
-  const [authBusy, setAuthBusy] = useState(false);
-
+export default function AdminScreen({ adminToken, adminInfo, onLogout, onSessionExpired }) {
   const [tab, setTab] = useState('users'); // 'users' | 'rooms' | 'matches' | 'audit' | 'system'
   const [overview, setOverview] = useState(null);
   const [rooms, setRooms] = useState([]);
@@ -115,8 +108,7 @@ export default function AdminScreen() {
         setAuditLogs(al.logs || []);
       } catch (err) {
         if (err.status === 401 || err.status === 403) {
-          localStorage.removeItem(ADMIN_TOKEN_KEY);
-          setAdminToken('');
+          onSessionExpired?.(err.message || 'Admin session expired.');
         } else {
           showToast('error', err.message || 'Failed to load admin data');
         }
@@ -124,7 +116,7 @@ export default function AdminScreen() {
         setLoading(false);
       }
     },
-    [adminToken]
+    [adminToken, onSessionExpired]
   );
 
   useEffect(() => {
@@ -137,31 +129,9 @@ export default function AdminScreen() {
     setPage(1);
   }, [searchQuery, statusFilter, dateFilter]);
 
-  const handleAdminLogin = async (e) => {
-    e.preventDefault();
-    setAuthError('');
-    setAuthBusy(true);
-    soundManager.playClick();
-    try {
-      const data = await adminFetch('/api/admin/login', null, {
-        method: 'POST',
-        body: JSON.stringify({ name: adminName, passcode }),
-      });
-      localStorage.setItem(ADMIN_TOKEN_KEY, data.token);
-      setAdminToken(data.token);
-      setPasscode('');
-    } catch (err) {
-      setAuthError(err.message || 'Invalid Admin credentials');
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
   const handleLogout = () => {
     soundManager.playClick();
-    localStorage.removeItem(ADMIN_TOKEN_KEY);
-    setAdminToken('');
-    setOverview(null);
+    onLogout?.();
   };
 
   const handleGlobalBroadcast = async (e) => {
@@ -359,76 +329,9 @@ export default function AdminScreen() {
   const safePage = Math.min(page, totalPages);
   const pagedUsers = filteredUsers.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 
-  // --- Separate Admin Login Gate ---
-  if (!adminToken) {
-    return (
-      <div className="max-w-md mx-auto px-4 py-12">
-        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-6 sm:p-8 space-y-6">
-          <div className="text-center space-y-2">
-            <div className="w-16 h-16 mx-auto rounded-2xl bg-gradient-to-br from-amber-400 via-orange-500 to-rose-500 flex items-center justify-center shadow-lg shadow-orange-500/25">
-              <ShieldCheck className="w-8 h-8 text-slate-950" />
-            </div>
-            <div className="text-xs font-extrabold uppercase tracking-widest text-amber-500">
-              Authorized Access Only
-            </div>
-            <h1 className="font-display text-2xl font-black text-slate-900 dark:text-white">
-              Admin Portal — AMAN
-            </h1>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Sign in with your administrator credentials to manage registered users, profile photos, and live matches.
-            </p>
-          </div>
-
-          {authError && (
-            <div className="flex items-center gap-2 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-500 text-xs font-bold">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{authError}</span>
-            </div>
-          )}
-
-          <form onSubmit={handleAdminLogin} className="space-y-4">
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5">
-                Admin Name
-              </label>
-              <input
-                type="text"
-                required
-                value={adminName}
-                onChange={(e) => setAdminName(e.target.value)}
-                className="w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5">
-                Admin Passcode
-              </label>
-              <input
-                type="password"
-                required
-                value={passcode}
-                onChange={(e) => setPasscode(e.target.value)}
-                placeholder="Enter admin passcode"
-                className="w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={authBusy}
-              className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-extrabold text-sm shadow-lg hover:brightness-105 disabled:opacity-60 transition cursor-pointer"
-            >
-              {authBusy ? 'Verifying...' : 'Unlock Admin Portal'}
-            </button>
-          </form>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
+    <div className="dark min-h-screen bg-slate-950 text-slate-100">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
       {/* Admin Header Banner */}
       <div className="rounded-3xl bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 border border-white/10 p-6 text-white shadow-xl flex flex-col lg:flex-row lg:items-center justify-between gap-5">
         <div className="flex items-center gap-4">
@@ -437,10 +340,10 @@ export default function AdminScreen() {
           </div>
           <div>
             <div className="text-xs font-extrabold uppercase tracking-widest text-amber-400">
-              Ludo Royale Control Center
+              Ludo Royale Private Control Center
             </div>
             <h1 className="font-display text-2xl sm:text-3xl font-black">
-              Admin Portal — <span className="text-amber-300">AMAN</span>
+              Admin Dashboard — <span className="text-amber-300">{adminInfo?.name || 'AMAN'}</span>
             </h1>
           </div>
         </div>
@@ -468,18 +371,17 @@ export default function AdminScreen() {
             onClick={handleLogout}
             className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 text-xs font-bold transition cursor-pointer"
           >
-            <LogOut className="w-4 h-4" /> Lock Portal
+            <LogOut className="w-4 h-4" /> Logout
           </button>
         </div>
       </div>
 
       {toast && (
         <div
-          className={`flex items-center gap-2 p-3.5 rounded-2xl border text-xs font-bold ${
-            toast.type === 'error'
+          className={`flex items-center gap-2 p-3.5 rounded-2xl border text-xs font-bold ${toast.type === 'error'
               ? 'bg-rose-500/10 border-rose-500/30 text-rose-500'
               : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-500'
-          }`}
+            }`}
         >
           {toast.type === 'error' ? <AlertCircle className="w-4 h-4" /> : <CheckCircle2 className="w-4 h-4" />}
           <span>{toast.text}</span>
@@ -557,11 +459,10 @@ export default function AdminScreen() {
               soundManager.playClick();
               setTab(t.id);
             }}
-            className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition cursor-pointer ${
-              tab === t.id
+            className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition cursor-pointer ${tab === t.id
                 ? 'bg-white dark:bg-slate-800 text-amber-600 dark:text-amber-400 shadow-sm'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-            }`}
+              }`}
           >
             {t.label}
           </button>
@@ -629,11 +530,10 @@ export default function AdminScreen() {
                 return (
                   <div
                     key={u.id}
-                    className={`rounded-2xl border overflow-hidden flex flex-col transition shadow-sm hover:shadow-lg ${
-                      isBlocked
+                    className={`rounded-2xl border overflow-hidden flex flex-col transition shadow-sm hover:shadow-lg ${isBlocked
                         ? 'bg-rose-500/5 border-rose-500/30'
                         : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700'
-                    }`}
+                      }`}
                   >
                     {/* User Photograph */}
                     <div className="relative aspect-[4/3] bg-slate-900 overflow-hidden group">
@@ -663,11 +563,10 @@ export default function AdminScreen() {
                       )}
 
                       <span
-                        className={`absolute top-2 left-2 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase shadow ${
-                          isBlocked
+                        className={`absolute top-2 left-2 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase shadow ${isBlocked
                             ? 'bg-rose-500 text-white'
                             : 'bg-emerald-500 text-slate-950'
-                        }`}
+                          }`}
                       >
                         {isBlocked ? 'Blocked' : 'Active'}
                       </span>
@@ -708,11 +607,10 @@ export default function AdminScreen() {
                         <button
                           type="button"
                           onClick={() => handleToggleUserStatus(u)}
-                          className={`p-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-                            isBlocked
+                          className={`p-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${isBlocked
                               ? 'bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25'
                               : 'bg-amber-500/15 text-amber-500 hover:bg-amber-500/25'
-                          }`}
+                            }`}
                           title={isBlocked ? 'Unblock account' : 'Block account'}
                         >
                           {isBlocked ? <UserCheck className="w-4 h-4" /> : <Ban className="w-4 h-4" />}
@@ -789,13 +687,12 @@ export default function AdminScreen() {
                           {r.isPrivate ? 'Private' : 'Public'}
                         </span>
                         <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
-                            r.status === 'PLAYING'
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${r.status === 'PLAYING'
                               ? 'bg-emerald-500/15 text-emerald-500'
                               : r.status === 'WAITING'
-                              ? 'bg-sky-500/15 text-sky-500'
-                              : 'bg-slate-500/15 text-slate-400'
-                          }`}
+                                ? 'bg-sky-500/15 text-sky-500'
+                                : 'bg-slate-500/15 text-slate-400'
+                            }`}
                         >
                           {r.status}
                         </span>
@@ -828,9 +725,8 @@ export default function AdminScreen() {
                         />
                         <span>{p.name}</span>
                         <span
-                          className={`w-2 h-2 rounded-full ${
-                            p.connected ? 'bg-emerald-500' : 'bg-rose-500'
-                          }`}
+                          className={`w-2 h-2 rounded-full ${p.connected ? 'bg-emerald-500' : 'bg-rose-500'
+                            }`}
                         />
                       </span>
                     ))}
@@ -1100,11 +996,10 @@ export default function AdminScreen() {
                   </h3>
                   <div className="text-xs font-bold text-amber-500">@{detailUser.username}</div>
                   <span
-                    className={`inline-block mt-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${
-                      detailUser.status === 'blocked'
+                    className={`inline-block mt-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${detailUser.status === 'blocked'
                         ? 'bg-rose-500/15 text-rose-500'
                         : 'bg-emerald-500/15 text-emerald-500'
-                    }`}
+                      }`}
                   >
                     {detailUser.status} • Role: {detailUser.role}
                   </span>
@@ -1157,11 +1052,10 @@ export default function AdminScreen() {
               <button
                 type="button"
                 onClick={() => handleToggleUserStatus(detailUser)}
-                className={`flex-1 py-2.5 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer ${
-                  detailUser.status === 'blocked'
+                className={`flex-1 py-2.5 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer ${detailUser.status === 'blocked'
                     ? 'bg-emerald-500 text-slate-950'
                     : 'bg-amber-500 text-slate-950'
-                }`}
+                  }`}
               >
                 {detailUser.status === 'blocked' ? <UserCheck className="w-4 h-4" /> : <Ban className="w-4 h-4" />}
                 {detailUser.status === 'blocked' ? 'Unblock User' : 'Block User'}
@@ -1214,6 +1108,7 @@ export default function AdminScreen() {
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }

@@ -25,6 +25,12 @@ import {
   setUserStatus,
   logAdminAction,
   getAdminAuditLogs,
+  createAdminSession,
+  revokeAdminSession,
+  revokeAllAdminSessions,
+  getLoginAttemptState,
+  recordFailedLoginAttempt,
+  clearLoginAttempts,
 } from './db.js';
 import {
   saveCapturedPhoto,
@@ -36,10 +42,14 @@ import {
   verifyPassword,
   signToken,
   verifyToken,
+  verifyAdminSessionToken,
   authMiddleware,
   adminMiddleware,
   ADMIN_NAME,
+  ADMIN_USERNAME,
+  ADMIN_EMAIL,
   ADMIN_PASSCODE,
+  ADMIN_IDLE_TIMEOUT_MS,
 } from './auth.js';
 import { RoomManager } from './roomManager.js';
 
@@ -194,14 +204,24 @@ app.get('/api/users/:id/photo', (req, res) => {
   const authHeader = req.headers.authorization || '';
   const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
   const queryToken = req.query.token ? String(req.query.token) : null;
-  const decoded = verifyToken(bearer || queryToken);
+  const rawToken = bearer || queryToken;
+  const decoded = verifyToken(rawToken);
 
   if (!decoded) {
     return res.status(401).json({ error: 'Authentication required to view profile photos.' });
   }
-  const isAdmin = decoded.role === 'admin';
+
+  let isAuthorizedAdmin = false;
+  if (decoded.role === 'admin') {
+    const adminCheck = verifyAdminSessionToken(rawToken);
+    if (adminCheck.error) {
+      return res.status(adminCheck.status).json({ error: adminCheck.error });
+    }
+    isAuthorizedAdmin = true;
+  }
+
   const isOwner = decoded.id === req.params.id;
-  if (!isAdmin && !isOwner) {
+  if (!isAuthorizedAdmin && !isOwner) {
     return res.status(403).json({ error: 'Forbidden: you cannot access another user’s private photograph.' });
   }
 
@@ -278,7 +298,9 @@ app.get('/api/rooms/:code', (req, res) => {
   });
 });
 
-// --- Admin Portal API (Admin: AMAN) ---
+// --- Private Admin Portal API (Admin: AMAN) ---
+
+const RECOVERY_CODE_FILE = path.resolve(__dirname, '../data/admin-recovery-code.txt');
 
 function getOrInitAdminPasswordHash() {
   let stored = getAdminConfig('admin_password_hash');
@@ -289,21 +311,210 @@ function getOrInitAdminPasswordHash() {
   return stored;
 }
 
+function isAdminIdentifier(identifier) {
+  const clean = String(identifier || '').trim().toLowerCase();
+  return clean === ADMIN_USERNAME || clean === ADMIN_EMAIL || clean === ADMIN_NAME.toLowerCase();
+}
+
+function getClientAttemptKey(req, prefix = 'login') {
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  return `${prefix}:${ip}`;
+}
+
 app.post('/api/admin/login', (req, res) => {
-  const { name, passcode } = req.body || {};
-  const cleanName = String(name || '').trim().toUpperCase();
-  const storedHash = getOrInitAdminPasswordHash();
-  if (cleanName !== ADMIN_NAME || !verifyPassword(String(passcode || ''), storedHash)) {
-    return res.status(401).json({ error: 'Invalid Admin credentials.' });
+  const attemptKey = getClientAttemptKey(req, 'admin-login');
+  const lockState = getLoginAttemptState(attemptKey);
+  if (lockState.isLocked) {
+    const mins = Math.max(1, Math.ceil((lockState.lockedUntil - Date.now()) / 60000));
+    return res.status(429).json({
+      error: `Too many failed login attempts. Account locked for ${mins} minute(s).`,
+      lockedUntil: lockState.lockedUntil,
+    });
   }
-  const token = signToken({ role: 'admin', adminName: ADMIN_NAME }, 60 * 60 * 24 * 7);
+
+  const { identifier, password, name, passcode } = req.body || {};
+  const rawId = identifier ?? name;
+  const rawPw = password ?? passcode;
+  const storedHash = getOrInitAdminPasswordHash();
+
+  if (!isAdminIdentifier(rawId) || !verifyPassword(String(rawPw || ''), storedHash)) {
+    const failState = recordFailedLoginAttempt(attemptKey);
+    logAdminAction({
+      id: crypto.randomUUID(),
+      adminName: 'SECURITY',
+      action: failState.isLocked ? 'ADMIN_LOCKOUT' : 'ADMIN_LOGIN_FAILED',
+      details: `Failed admin login attempt (${failState.attempts}/${failState.maxAttempts}) from ${req.ip || 'unknown'}`,
+    });
+    if (failState.isLocked) {
+      return res.status(429).json({
+        error: 'Too many failed login attempts. Try again in 15 minutes.',
+        lockedUntil: failState.lockedUntil,
+      });
+    }
+    const remaining = Math.max(0, failState.maxAttempts - failState.attempts);
+    return res.status(401).json({
+      error: `Invalid Admin credentials. ${remaining} attempt(s) remaining before temporary lockout.`,
+    });
+  }
+
+  clearLoginAttempts(attemptKey);
+  const sid = crypto.randomBytes(24).toString('hex');
+  const ttlSeconds = 60 * 60 * 12; // 12h max lifetime (plus 15m inactivity expiry)
+  createAdminSession({
+    id: sid,
+    adminUsername: ADMIN_USERNAME,
+    expiresAt: Date.now() + ttlSeconds * 1000,
+  });
+
+  const token = signToken(
+    { sid, role: 'admin', adminName: ADMIN_NAME, username: ADMIN_USERNAME },
+    ttlSeconds
+  );
+
   logAdminAction({
     id: crypto.randomUUID(),
     adminName: ADMIN_NAME,
     action: 'ADMIN_LOGIN',
-    details: 'Admin logged into Admin Portal',
+    details: 'Admin logged into Private Admin Dashboard',
   });
-  res.json({ token, admin: { name: ADMIN_NAME, role: 'admin' } });
+
+  res.json({
+    token,
+    admin: {
+      name: ADMIN_NAME,
+      username: ADMIN_USERNAME,
+      email: ADMIN_EMAIL,
+      role: 'admin',
+    },
+    idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS,
+  });
+});
+
+app.get('/api/admin/session', adminMiddleware, (req, res) => {
+  res.json({
+    ok: true,
+    admin: {
+      name: req.admin.adminName,
+      username: req.admin.username || ADMIN_USERNAME,
+      email: ADMIN_EMAIL,
+      role: 'admin',
+    },
+    idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS,
+    lastActiveAt: req.adminSession.lastActiveAt,
+  });
+});
+
+app.post('/api/admin/logout', adminMiddleware, (req, res) => {
+  revokeAdminSession(req.admin.sid);
+  logAdminAction({
+    id: crypto.randomUUID(),
+    adminName: req.admin.adminName,
+    action: 'ADMIN_LOGOUT',
+    details: 'Admin logged out and invalidated session',
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/forgot-password', (req, res) => {
+  const { identifier } = req.body || {};
+  if (!identifier) {
+    return res.status(400).json({ error: 'Please enter your Admin Username or Email.' });
+  }
+
+  if (isAdminIdentifier(identifier)) {
+    const code = crypto.randomBytes(4).toString('hex').toUpperCase();
+    const expiresAt = Date.now() + 10 * 60 * 1000;
+    setAdminConfig(
+      'admin_recovery',
+      JSON.stringify({ hash: hashPassword(code), expiresAt })
+    );
+    try {
+      fs.writeFileSync(
+        RECOVERY_CODE_FILE,
+        `Ludo Royale Admin Recovery Code (expires ${new Date(expiresAt).toISOString()}): ${code}\n`,
+        'utf8'
+      );
+    } catch (err) {
+      console.error('Could not write recovery code file:', err);
+    }
+    console.log(`[ADMIN RECOVERY] One-time recovery code for ${ADMIN_NAME}: ${code}`);
+    logAdminAction({
+      id: crypto.randomUUID(),
+      adminName: 'SECURITY',
+      action: 'ADMIN_RECOVERY_REQUESTED',
+      details: 'Generated 10-minute recovery code on server host',
+    });
+  }
+
+  res.json({
+    ok: true,
+    message:
+      'If the administrator account matches, a 10-minute one-time recovery code has been generated on the server console and data/admin-recovery-code.txt.',
+  });
+});
+
+app.post('/api/admin/reset-password', (req, res) => {
+  const attemptKey = getClientAttemptKey(req, 'admin-recovery');
+  const lockState = getLoginAttemptState(attemptKey);
+  if (lockState.isLocked) {
+    return res.status(429).json({ error: 'Too many failed recovery attempts. Please wait 15 minutes.' });
+  }
+
+  const { identifier, recoveryCode, newPassword, confirmPassword } = req.body || {};
+  if (!identifier || !recoveryCode || !newPassword) {
+    return res.status(400).json({ error: 'Identifier, recovery code, and new password are required.' });
+  }
+  if (String(newPassword).length < 6) {
+    return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+  }
+  if (confirmPassword !== undefined && String(newPassword) !== String(confirmPassword)) {
+    return res.status(400).json({ error: 'Passwords do not match.' });
+  }
+
+  const envRecoveryKey = process.env.LUDO_ADMIN_RECOVERY_KEY;
+  let validCode = false;
+
+  if (isAdminIdentifier(identifier)) {
+    if (envRecoveryKey && String(recoveryCode).trim() === envRecoveryKey) {
+      validCode = true;
+    } else {
+      const storedRaw = getAdminConfig('admin_recovery');
+      if (storedRaw) {
+        try {
+          const parsed = JSON.parse(storedRaw);
+          if (parsed.expiresAt > Date.now() && verifyPassword(String(recoveryCode).trim().toUpperCase(), parsed.hash)) {
+            validCode = true;
+          }
+        } catch {
+          // ignore malformed recovery JSON
+        }
+      }
+    }
+  }
+
+  if (!validCode) {
+    recordFailedLoginAttempt(attemptKey);
+    return res.status(401).json({ error: 'Invalid or expired recovery code.' });
+  }
+
+  clearLoginAttempts(attemptKey);
+  setAdminConfig('admin_password_hash', hashPassword(String(newPassword)));
+  setAdminConfig('admin_recovery', '');
+  try {
+    if (fs.existsSync(RECOVERY_CODE_FILE)) fs.unlinkSync(RECOVERY_CODE_FILE);
+  } catch {
+    // ignore
+  }
+  revokeAllAdminSessions();
+
+  logAdminAction({
+    id: crypto.randomUUID(),
+    adminName: ADMIN_NAME,
+    action: 'ADMIN_PASSWORD_RESET',
+    details: 'Admin password reset via recovery code; all sessions revoked',
+  });
+
+  res.json({ ok: true, message: 'Admin password has been reset. Please log in with your new password.' });
 });
 
 app.put('/api/admin/password', adminMiddleware, (req, res) => {

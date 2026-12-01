@@ -15,8 +15,169 @@ import ResultScreen from './screens/ResultScreen';
 import ProfileScreen from './screens/ProfileScreen';
 import HistoryScreen from './screens/HistoryScreen';
 import SettingsScreen from './screens/SettingsScreen';
+import AdminLoginScreen from './screens/AdminLoginScreen';
 import AdminScreen from './screens/AdminScreen';
 import { Megaphone, X } from 'lucide-react';
+
+const ADMIN_SESSION_KEY = 'ludo_royale_admin_session_token';
+const ADMIN_LOGIN_PATH = '/admin-secure-login';
+const ADMIN_DASHBOARD_PATH = '/admin-dashboard';
+
+function isAdminRoutePath(pathname) {
+  return (
+    pathname === ADMIN_LOGIN_PATH ||
+    pathname === ADMIN_DASHBOARD_PATH ||
+    pathname === '/admin' ||
+    pathname.startsWith('/admin/')
+  );
+}
+
+function AdminPortalRouter({ pathname, onPathChange }) {
+  const [adminToken, setAdminToken] = useState(() => {
+    localStorage.removeItem('ludo_royale_admin_token');
+    return sessionStorage.getItem(ADMIN_SESSION_KEY) || '';
+  });
+  const [adminInfo, setAdminInfo] = useState(null);
+  const [idleTimeoutMs, setIdleTimeoutMs] = useState(15 * 60 * 1000);
+  const [verifying, setVerifying] = useState(true);
+  const [notice, setNotice] = useState('');
+
+  const forceToLogin = useCallback(
+    (msg = '') => {
+      sessionStorage.removeItem(ADMIN_SESSION_KEY);
+      setAdminToken('');
+      setAdminInfo(null);
+      if (msg) setNotice(msg);
+      if (window.location.pathname !== ADMIN_LOGIN_PATH) {
+        window.history.replaceState({}, '', ADMIN_LOGIN_PATH);
+        onPathChange(ADMIN_LOGIN_PATH);
+      }
+    },
+    [onPathChange]
+  );
+
+  const verifySession = useCallback(
+    async (tokenToCheck) => {
+      if (!tokenToCheck) {
+        setVerifying(false);
+        forceToLogin();
+        return false;
+      }
+      setVerifying(true);
+      try {
+        const res = await fetch('/api/admin/session', {
+          headers: { Authorization: `Bearer ${tokenToCheck}` },
+        });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          forceToLogin(errData.error || 'Please sign in to access the Admin Dashboard.');
+          return false;
+        }
+        const data = await res.json();
+        setAdminInfo(data.admin);
+        if (data.idleTimeoutMs) setIdleTimeoutMs(data.idleTimeoutMs);
+        if (window.location.pathname !== ADMIN_DASHBOARD_PATH) {
+          window.history.replaceState({}, '', ADMIN_DASHBOARD_PATH);
+          onPathChange(ADMIN_DASHBOARD_PATH);
+        }
+        return true;
+      } catch {
+        forceToLogin('Unable to verify administrator session.');
+        return false;
+      } finally {
+        setVerifying(false);
+      }
+    },
+    [forceToLogin, onPathChange]
+  );
+
+  // Verify on mount, URL change, popstate, and bfcache pageshow
+  useEffect(() => {
+    verifySession(sessionStorage.getItem(ADMIN_SESSION_KEY) || '');
+
+    const onPageShow = () => {
+      verifySession(sessionStorage.getItem(ADMIN_SESSION_KEY) || '');
+    };
+    window.addEventListener('pageshow', onPageShow);
+    return () => window.removeEventListener('pageshow', onPageShow);
+  }, [pathname, verifySession]);
+
+  // Automatic client-side inactivity logout matching server idle timeout
+  useEffect(() => {
+    if (!adminToken || !adminInfo) return;
+    let timerId = null;
+
+    const resetIdleTimer = () => {
+      if (timerId) clearTimeout(timerId);
+      timerId = setTimeout(async () => {
+        try {
+          await fetch('/api/admin/logout', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${adminToken}` },
+          });
+        } catch {
+          // ignore
+        }
+        forceToLogin('Session expired due to inactivity. Please log in again.');
+      }, idleTimeoutMs);
+    };
+
+    const events = ['mousemove', 'keydown', 'click', 'scroll', 'touchstart'];
+    events.forEach((ev) => window.addEventListener(ev, resetIdleTimer, { passive: true }));
+    resetIdleTimer();
+
+    return () => {
+      if (timerId) clearTimeout(timerId);
+      events.forEach((ev) => window.removeEventListener(ev, resetIdleTimer));
+    };
+  }, [adminToken, adminInfo, idleTimeoutMs, forceToLogin]);
+
+  const handleLoginSuccess = (data) => {
+    sessionStorage.setItem(ADMIN_SESSION_KEY, data.token);
+    setAdminToken(data.token);
+    setAdminInfo(data.admin);
+    if (data.idleTimeoutMs) setIdleTimeoutMs(data.idleTimeoutMs);
+    setNotice('');
+    window.history.replaceState({}, '', ADMIN_DASHBOARD_PATH);
+    onPathChange(ADMIN_DASHBOARD_PATH);
+  };
+
+  const handleLogout = async () => {
+    const tk = sessionStorage.getItem(ADMIN_SESSION_KEY);
+    if (tk) {
+      try {
+        await fetch('/api/admin/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tk}` },
+        });
+      } catch {
+        // ignore
+      }
+    }
+    forceToLogin('You have securely logged out of the Admin Dashboard.');
+  };
+
+  if (verifying && pathname !== ADMIN_LOGIN_PATH) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-300 flex items-center justify-center text-sm font-semibold">
+        Verifying administrator session...
+      </div>
+    );
+  }
+
+  if (!adminToken || !adminInfo || pathname === ADMIN_LOGIN_PATH) {
+    return <AdminLoginScreen onLoginSuccess={handleLoginSuccess} notice={notice} />;
+  }
+
+  return (
+    <AdminScreen
+      adminToken={adminToken}
+      adminInfo={adminInfo}
+      onLogout={handleLogout}
+      onSessionExpired={(msg) => forceToLogin(msg)}
+    />
+  );
+}
 
 function AppShell() {
   const { activePlayer } = useAuth();
@@ -193,23 +354,28 @@ function AppShell() {
         {screen === 'profile' && <ProfileScreen navigate={navigate} />}
         {screen === 'history' && <HistoryScreen navigate={navigate} />}
         {screen === 'settings' && <SettingsScreen />}
-        {screen === 'admin' && <AdminScreen />}
       </main>
 
       <footer className="border-t border-slate-200/70 dark:border-slate-800/70 py-4 px-4 text-center text-xs text-slate-500 dark:text-slate-400">
-        Ludo Royale • Admin:{' '}
-        <button
-          onClick={() => navigate('admin')}
-          className="font-bold text-amber-500 hover:underline cursor-pointer"
-        >
-          AMAN
-        </button>
+        Ludo Royale • Classic & Online Arena
       </footer>
     </div>
   );
 }
 
 export default function App() {
+  const [pathname, setPathname] = useState(() => window.location.pathname);
+
+  useEffect(() => {
+    const handlePop = () => setPathname(window.location.pathname);
+    window.addEventListener('popstate', handlePop);
+    return () => window.removeEventListener('popstate', handlePop);
+  }, []);
+
+  if (isAdminRoutePath(pathname)) {
+    return <AdminPortalRouter pathname={pathname} onPathChange={setPathname} />;
+  }
+
   return (
     <SettingsProvider>
       <AuthProvider>

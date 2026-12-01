@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { io } from '../client/node_modules/socket.io-client/build/esm/index.js';
+import { clearLoginAttempts } from '../server/db.js';
 
 const PORT = 3199;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -262,7 +264,7 @@ async function run() {
     assert.equal(reJoin.room.status, 'PLAYING');
     console.log('✓ Player 2 mid-game reconnection verified');
 
-    // 4. Admin Portal (AMAN) tests
+    // 4. Admin Portal () tests
     const unauthAdmin = await fetch(`${BASE}/api/admin/overview`, {
       headers: { Authorization: `Bearer ${regData.token}` },
     });
@@ -433,10 +435,108 @@ async function run() {
     assert.ok(auditJson.logs.some((l) => l.action === 'CSV_EXPORTED'));
     console.log('✓ Admin audit logs verified');
 
+    // Private admin routes served cleanly
+    const adminRouteRes = await fetch(`${BASE}/admin-secure-login`);
+    assert.equal(adminRouteRes.status, 200);
+    const adminDashRouteRes = await fetch(`${BASE}/admin-dashboard`);
+    assert.equal(adminDashRouteRes.status, 200);
+    console.log('✓ Private Admin URLs served cleanly');
+
+    // Admin email login + session check + Forgot/Reset password + Logout revocation + Lockout
+    const emailLoginRes = await fetch(`${BASE}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'aman@ludoroyale.local', password: origPass }),
+    });
+    assert.equal(emailLoginRes.status, 200);
+    const emailAuth = await emailLoginRes.json();
+
+    const sessionOk = await fetch(`${BASE}/api/admin/session`, {
+      headers: { Authorization: `Bearer ${emailAuth.token}` },
+    });
+    assert.equal(sessionOk.status, 200);
+
+    // Logout revokes session and blocks subsequent dashboard/photo requests
+    const logoutRes = await fetch(`${BASE}/api/admin/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${emailAuth.token}` },
+    });
+    assert.equal(logoutRes.status, 200);
+
+    const sessionAfterLogout = await fetch(`${BASE}/api/admin/session`, {
+      headers: { Authorization: `Bearer ${emailAuth.token}` },
+    });
+    assert.equal(sessionAfterLogout.status, 401);
+
+    const photoAfterLogout = await fetch(`${BASE}/api/users/${regData.user.id}/photo`, {
+      headers: { Authorization: `Bearer ${emailAuth.token}` },
+    });
+    assert.equal(photoAfterLogout.status, 401);
+    console.log('✓ Admin logout session revocation verified');
+
+    // Forgot Password -> Server-side recovery code -> Reset Password -> Restore
+    const forgotRes = await fetch(`${BASE}/api/admin/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'aman@ludoroyale.local' }),
+    });
+    assert.equal(forgotRes.status, 200);
+    const recoveryText = fs.readFileSync('data/admin-recovery-code.txt', 'utf8');
+    const codeMatch = recoveryText.match(/:\s*([A-Z0-9]+)\s*$/);
+    assert.ok(codeMatch && codeMatch[1]);
+
+    const resetRes = await fetch(`${BASE}/api/admin/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        identifier: 'aman@ludoroyale.local',
+        recoveryCode: codeMatch[1],
+        newPassword: 'recovered_pw_99',
+        confirmPassword: 'recovered_pw_99',
+      }),
+    });
+    assert.equal(resetRes.status, 200);
+
+    const recoveredLogin = await fetch(`${BASE}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'aman', password: 'recovered_pw_99' }),
+    });
+    assert.equal(recoveredLogin.status, 200);
+    const recoveredAuth = await recoveredLogin.json();
+
+    // Restore original password
+    await fetch(`${BASE}/api/admin/password`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${recoveredAuth.token}`,
+      },
+      body: JSON.stringify({ currentPassword: 'recovered_pw_99', newPassword: origPass }),
+    });
+    console.log('✓ Admin forgot/reset password flow verified');
+
+    // Brute-force login attempt limit (5 failed attempts -> 429)
+    let lastStatus = 0;
+    for (let i = 0; i < 5; i++) {
+      const failRes = await fetch(`${BASE}/api/admin/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: 'aman', password: 'wrong_attempt_xyz' }),
+      });
+      lastStatus = failRes.status;
+    }
+    assert.equal(lastStatus, 429);
+    console.log('✓ Brute-force login lockout (429) verified');
+
     s1.disconnect();
     s2Re.disconnect();
     console.log('ALL E2E CHECKS PASSED');
   } finally {
+    clearLoginAttempts('admin-login:::ffff:127.0.0.1');
+    clearLoginAttempts('admin-login:127.0.0.1');
+    clearLoginAttempts('admin-recovery:::ffff:127.0.0.1');
+    clearLoginAttempts('admin-recovery:127.0.0.1');
     proc.kill();
     if (stderr) console.error('Server stderr:', stderr);
   }

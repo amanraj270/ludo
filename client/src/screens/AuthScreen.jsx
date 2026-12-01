@@ -142,22 +142,20 @@ export default function AuthScreen({ initialTab = 'login', navigate }) {
           <button
             type="button"
             onClick={() => switchTab('login')}
-            className={`py-2.5 rounded-xl text-sm font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${
-              tab === 'login'
+            className={`py-2.5 rounded-xl text-sm font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${tab === 'login'
                 ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
                 : 'text-slate-500 dark:text-slate-400'
-            }`}
+              }`}
           >
             <LogIn className="w-4 h-4" /> Sign In
           </button>
           <button
             type="button"
             onClick={() => switchTab('register')}
-            className={`py-2.5 rounded-xl text-sm font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${
-              tab === 'register'
+            className={`py-2.5 rounded-xl text-sm font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${tab === 'register'
                 ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
                 : 'text-slate-500 dark:text-slate-400'
-            }`}
+              }`}
           >
             <UserPlus className="w-4 h-4" /> Register
           </button>
@@ -232,7 +230,7 @@ export default function AuthScreen({ initialTab = 'login', navigate }) {
                       maxLength={48}
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
-                      placeholder="Aman Sharma"
+                      placeholder=" Sharma"
                       className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
                     />
                   </div>
@@ -323,9 +321,8 @@ export default function AuthScreen({ initialTab = 'login', navigate }) {
                         key={av.id}
                         type="button"
                         onClick={() => setAvatar(av.id)}
-                        className={`h-9 rounded-xl bg-gradient-to-br ${av.bg} flex items-center justify-center text-base transition cursor-pointer ${
-                          avatar === av.id ? 'ring-3 ring-amber-400 scale-105' : 'opacity-70 hover:opacity-100'
-                        }`}
+                        className={`h-9 rounded-xl bg-gradient-to-br ${av.bg} flex items-center justify-center text-base transition cursor-pointer ${avatar === av.id ? 'ring-3 ring-amber-400 scale-105' : 'opacity-70 hover:opacity-100'
+                          }`}
                         title={av.label}
                       >
                         {av.emoji}
@@ -345,10 +342,10 @@ export default function AuthScreen({ initialTab = 'login', navigate }) {
             {busy
               ? 'Please wait...'
               : tab === 'login'
-              ? 'Sign In'
-              : confirmedPhoto
-              ? 'Complete Registration'
-              : 'Capture & Confirm Photo to Register'}
+                ? 'Sign In'
+                : confirmedPhoto
+                  ? 'Complete Registration'
+                  : 'Capture & Confirm Photo to Register'}
           </button>
         </form>
 

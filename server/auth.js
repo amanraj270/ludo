@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { getAdminSession, revokeAdminSession, touchAdminSession } from './db.js';
 
 const SECRET = process.env.LUDO_JWT_SECRET || 'ludo-royale-dev-secret-change-in-prod-2026';
 
@@ -70,7 +71,34 @@ export function verifyToken(token) {
 }
 
 export const ADMIN_NAME = 'AMAN';
+export const ADMIN_USERNAME = (process.env.LUDO_ADMIN_USERNAME || 'aman').trim().toLowerCase();
+export const ADMIN_EMAIL = (process.env.LUDO_ADMIN_EMAIL || 'aman@ludoroyale.local').trim().toLowerCase();
 export const ADMIN_PASSCODE = process.env.LUDO_ADMIN_KEY || 'aman1234';
+export const ADMIN_IDLE_TIMEOUT_MS = Number(process.env.LUDO_ADMIN_IDLE_MS) || 15 * 60 * 1000;
+
+export function verifyAdminSessionToken(token) {
+  if (!token) return { error: 'Admin authentication required', status: 401 };
+  const decoded = verifyToken(token);
+  if (!decoded) return { error: 'Invalid or expired admin token', status: 401 };
+  if (decoded.role !== 'admin' || !decoded.sid) {
+    return { error: 'Admin privileges required', status: 403 };
+  }
+  const session = getAdminSession(decoded.sid);
+  if (!session || session.revoked) {
+    return { error: 'Admin session has been logged out or revoked', status: 401 };
+  }
+  const now = Date.now();
+  if (session.expiresAt < now) {
+    revokeAdminSession(session.id);
+    return { error: 'Admin session expired', status: 401 };
+  }
+  if (now - session.lastActiveAt > ADMIN_IDLE_TIMEOUT_MS) {
+    revokeAdminSession(session.id);
+    return { error: 'Admin session expired due to inactivity', status: 401 };
+  }
+  touchAdminSession(session.id);
+  return { decoded, session };
+}
 
 export function authMiddleware(req, res, next) {
   const authHeader = req.headers.authorization || '';
@@ -89,13 +117,11 @@ export function authMiddleware(req, res, next) {
 export function adminMiddleware(req, res, next) {
   const authHeader = req.headers.authorization || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
-  if (!token) {
-    return res.status(401).json({ error: 'Admin authentication required' });
+  const result = verifyAdminSessionToken(token);
+  if (result.error) {
+    return res.status(result.status).json({ error: result.error });
   }
-  const decoded = verifyToken(token);
-  if (!decoded || decoded.role !== 'admin') {
-    return res.status(403).json({ error: 'Admin privileges required' });
-  }
-  req.admin = decoded;
+  req.admin = result.decoded;
+  req.adminSession = result.session;
   next();
 }
