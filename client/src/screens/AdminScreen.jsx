@@ -17,6 +17,7 @@ import {
   Globe,
   AlertCircle,
   CheckCircle2,
+  KeyRound,
 } from 'lucide-react';
 import { COLOR_META } from '@shared/ludoEngine';
 import AvatarBadge from '../components/AvatarBadge';
@@ -59,6 +60,10 @@ export default function AdminScreen() {
   const [globalText, setGlobalText] = useState('');
   const [roomMsgMap, setRoomMsgMap] = useState({});
   const [toast, setToast] = useState(null);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
 
   const showToast = (type, text) => {
     setToast({ type, text });
@@ -210,6 +215,34 @@ export default function AdminScreen() {
     }
   };
 
+  const handleChangePassword = async (e) => {
+    e.preventDefault();
+    if (newPassword.length < 6) {
+      showToast('error', 'New password must be at least 6 characters.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      showToast('error', 'New password and confirmation do not match.');
+      return;
+    }
+    setPwBusy(true);
+    soundManager.playClick();
+    try {
+      await adminFetch('/api/admin/password', adminToken, {
+        method: 'PUT',
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      showToast('success', 'Admin password updated successfully!');
+    } catch (err) {
+      showToast('error', err.message || 'Could not update password');
+    } finally {
+      setPwBusy(false);
+    }
+  };
+
   // --- Admin Login Gate ---
   if (!adminToken) {
     return (
@@ -263,9 +296,6 @@ export default function AdminScreen() {
                 placeholder="Enter admin passcode"
                 className="w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
               />
-              <p className="text-[11px] text-slate-400 mt-1.5">
-                Default local passcode: <code className="font-mono font-bold text-amber-500">aman1234</code> (override via <code className="font-mono">LUDO_ADMIN_KEY</code>).
-              </p>
             </div>
 
             <button
@@ -310,6 +340,15 @@ export default function AdminScreen() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            onClick={() => {
+              soundManager.playClick();
+              setTab('system');
+            }}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-bold transition cursor-pointer"
+          >
+            <KeyRound className="w-4 h-4" /> Change Password
+          </button>
           <button
             onClick={() => {
               soundManager.playClick();
@@ -629,30 +668,103 @@ export default function AdminScreen() {
 
       {/* TAB 4: SYSTEM & SECURITY */}
       {tab === 'system' && overview && (
-        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-md grid sm:grid-cols-2 gap-5 text-sm">
-          <div className="space-y-2">
-            <h3 className="font-display font-extrabold text-base text-slate-900 dark:text-white">
-              Server Configuration
-            </h3>
-            <div className="space-y-1.5 text-slate-600 dark:text-slate-300 text-xs">
-              <div>• Lead Admin: <strong className="text-amber-500">{overview.adminName}</strong></div>
-              <div>• Dice RNG: Authoritative <code className="font-mono">crypto.randomInt(1, 7)</code></div>
-              <div>• Database Engine: Built-in <code className="font-mono">node:sqlite</code> (WAL enabled)</div>
-              <div>• Transport: Socket.IO WebSocket + HTTP Polling fallback</div>
-              <div>• Room Snapshot Recovery: Automatic on server restart</div>
+        <div className="grid lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-7 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-md grid sm:grid-cols-2 gap-5 text-sm">
+            <div className="space-y-2">
+              <h3 className="font-display font-extrabold text-base text-slate-900 dark:text-white">
+                Server Configuration
+              </h3>
+              <div className="space-y-1.5 text-slate-600 dark:text-slate-300 text-xs">
+                <div>• Lead Admin: <strong className="text-amber-500">{overview.adminName}</strong></div>
+                <div>• Dice RNG: Authoritative <code className="font-mono">crypto.randomInt(1, 7)</code></div>
+                <div>• Database Engine: Built-in <code className="font-mono">node:sqlite</code> (WAL enabled)</div>
+                <div>• Transport: Socket.IO WebSocket + HTTP Polling fallback</div>
+                <div>• Room Snapshot Recovery: Automatic on server restart</div>
+              </div>
+            </div>
+            <div className="space-y-2">
+              <h3 className="font-display font-extrabold text-base text-slate-900 dark:text-white">
+                Aggregate Gameplay Telemetry
+              </h3>
+              <div className="space-y-1.5 text-slate-600 dark:text-slate-300 text-xs">
+                <div>• Total User Captures: <strong>{overview.totalUserCaptures}</strong></div>
+                <div>• Total User Sixes Rolled: <strong>{overview.totalUserSixes}</strong></div>
+                <div>• Active WebSocket Clients: <strong>{overview.connectedSockets}</strong></div>
+                <div>• Security: HMAC-SHA256 JWT + Scrypt Password Hashing</div>
+              </div>
             </div>
           </div>
-          <div className="space-y-2">
-            <h3 className="font-display font-extrabold text-base text-slate-900 dark:text-white">
-              Aggregate Gameplay Telemetry
-            </h3>
-            <div className="space-y-1.5 text-slate-600 dark:text-slate-300 text-xs">
-              <div>• Total User Captures: <strong>{overview.totalUserCaptures}</strong></div>
-              <div>• Total User Sixes Rolled: <strong>{overview.totalUserSixes}</strong></div>
-              <div>• Active WebSocket Clients: <strong>{overview.connectedSockets}</strong></div>
-              <div>• Security: HMAC-SHA256 JWT + Scrypt Password Hashing</div>
+
+          <form
+            onSubmit={handleChangePassword}
+            className="lg:col-span-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-md space-y-4"
+          >
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-amber-500/15 text-amber-500 flex items-center justify-center">
+                <KeyRound className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="font-display font-extrabold text-base text-slate-900 dark:text-white">
+                  Change Admin Password
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Update the passcode used to unlock the Admin Portal.
+                </p>
+              </div>
             </div>
-          </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                Current Password
+              </label>
+              <input
+                type="password"
+                required
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder="Enter current password"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                New Password
+              </label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="At least 6 characters"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                Confirm New Password
+              </label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="Re-enter new password"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={pwBusy}
+              className="w-full py-3 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-extrabold text-xs hover:brightness-105 disabled:opacity-60 transition cursor-pointer"
+            >
+              {pwBusy ? 'Updating Password...' : 'Update Admin Password'}
+            </button>
+          </form>
         </div>
       )}
     </div>

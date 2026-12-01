@@ -19,6 +19,8 @@ import {
   getAllMatchesForAdmin,
   deleteMatchById,
   getAdminOverviewStats,
+  getAdminConfig,
+  setAdminConfig,
 } from './db.js';
 import {
   hashPassword,
@@ -189,14 +191,40 @@ app.get('/api/rooms/:code', (req, res) => {
 
 // --- Admin Portal API (Admin: AMAN) ---
 
+function getOrInitAdminPasswordHash() {
+  let stored = getAdminConfig('admin_password_hash');
+  if (!stored) {
+    stored = hashPassword(ADMIN_PASSCODE);
+    setAdminConfig('admin_password_hash', stored);
+  }
+  return stored;
+}
+
 app.post('/api/admin/login', (req, res) => {
   const { name, passcode } = req.body || {};
   const cleanName = String(name || '').trim().toUpperCase();
-  if (cleanName !== ADMIN_NAME || String(passcode || '') !== ADMIN_PASSCODE) {
+  const storedHash = getOrInitAdminPasswordHash();
+  if (cleanName !== ADMIN_NAME || !verifyPassword(String(passcode || ''), storedHash)) {
     return res.status(401).json({ error: 'Invalid Admin credentials.' });
   }
   const token = signToken({ role: 'admin', adminName: ADMIN_NAME }, 60 * 60 * 24 * 7);
   res.json({ token, admin: { name: ADMIN_NAME, role: 'admin' } });
+});
+
+app.put('/api/admin/password', adminMiddleware, (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (!currentPassword || !newPassword) {
+    return res.status(400).json({ error: 'Current and new passwords are required.' });
+  }
+  if (String(newPassword).length < 6) {
+    return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+  }
+  const storedHash = getOrInitAdminPasswordHash();
+  if (!verifyPassword(String(currentPassword), storedHash)) {
+    return res.status(401).json({ error: 'Current password is incorrect.' });
+  }
+  setAdminConfig('admin_password_hash', hashPassword(String(newPassword)));
+  res.json({ ok: true });
 });
 
 app.get('/api/admin/overview', adminMiddleware, (_req, res) => {

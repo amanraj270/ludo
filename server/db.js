@@ -52,7 +52,28 @@ db.exec(`
     status TEXT NOT NULL,
     updated_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS admin_config (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
 `);
+
+export function getAdminConfig(key) {
+  const row = db.prepare(`SELECT value FROM admin_config WHERE key = ?`).get(key);
+  return row ? row.value : null;
+}
+
+export function setAdminConfig(key, value) {
+  db.prepare(`
+    INSERT INTO admin_config (key, value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET
+      value = excluded.value,
+      updated_at = excluded.updated_at
+  `).run(key, String(value), Date.now());
+}
 
 export function createUser({ id, username, email, displayName, passwordHash, avatar = 'crown' }) {
   const now = Date.now();

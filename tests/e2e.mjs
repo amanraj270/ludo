@@ -219,6 +219,54 @@ async function run() {
     assert.equal(closeRes.status, 200);
     console.log('✓ Admin close room verified');
 
+    const origPass = process.env.LUDO_ADMIN_KEY || 'aman1234';
+    const badPwChange = await fetch(`${BASE}/api/admin/password`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminAuth.token}`,
+      },
+      body: JSON.stringify({ currentPassword: 'wrong_password', newPassword: 'new_secure_pw' }),
+    });
+    assert.equal(badPwChange.status, 401);
+
+    const goodPwChange = await fetch(`${BASE}/api/admin/password`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminAuth.token}`,
+      },
+      body: JSON.stringify({ currentPassword: origPass, newPassword: 'new_secure_pw' }),
+    });
+    assert.equal(goodPwChange.status, 200);
+
+    const oldLogin = await fetch(`${BASE}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'AMAN', passcode: origPass }),
+    });
+    assert.equal(oldLogin.status, 401);
+
+    const newLogin = await fetch(`${BASE}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'AMAN', passcode: 'new_secure_pw' }),
+    });
+    assert.equal(newLogin.status, 200);
+    const newAuth = await newLogin.json();
+
+    // Restore original password so test leaves DB clean
+    const restorePw = await fetch(`${BASE}/api/admin/password`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${newAuth.token}`,
+      },
+      body: JSON.stringify({ currentPassword: 'new_secure_pw', newPassword: origPass }),
+    });
+    assert.equal(restorePw.status, 200);
+    console.log('✓ Admin password change & verification passed');
+
     s1.disconnect();
     s2Re.disconnect();
     console.log('ALL E2E CHECKS PASSED');
