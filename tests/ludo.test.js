@@ -1,0 +1,148 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  MAIN_TRACK,
+  SAFE_TRACK_INDICES,
+  createGameState,
+  applyDiceRoll,
+  applyTokenMove,
+  chooseAIMove,
+  getTrackIndex,
+} from '../shared/ludoEngine.js';
+
+test('Main track has exactly 52 unique cells and 8 safe zones', () => {
+  assert.equal(MAIN_TRACK.length, 52);
+  const keys = new Set(MAIN_TRACK.map(([r, c]) => `${r}-${c}`));
+  assert.equal(keys.size, 52);
+  assert.equal(SAFE_TRACK_INDICES.size, 8);
+});
+
+test('Yard entry requires rolling 6 and grants bonus turn', () => {
+  let state = createGameState({
+    mode: 'local',
+    players: [
+      { id: 'p1', name: 'P1', color: 'red' },
+      { id: 'p2', name: 'P2', color: 'yellow' },
+    ],
+  });
+
+  // Roll 4 -> no valid moves, advances to P2
+  let res = applyDiceRoll(state, 0, 4);
+  assert.equal(res.event.type, 'NO_MOVES');
+  assert.equal(res.state.currentTurnIndex, 1);
+
+  // P2 rolls 6 -> can move out of yard
+  res = applyDiceRoll(res.state, 1, 6);
+  assert.equal(res.event.type, 'ROLLED');
+  assert.deepEqual(res.state.validMoves, [0, 1, 2, 3]);
+
+  // Move token 0 out -> progress 0, bonus turn keeps turn on P2
+  res = applyTokenMove(res.state, 1, 0);
+  assert.equal(res.state.players[1].tokens[0], 0);
+  assert.equal(res.event.bonusTurn, true);
+  assert.equal(res.state.currentTurnIndex, 1);
+  assert.equal(res.state.phase, 'ROLL');
+});
+
+test('Three consecutive 6s forfeits turn', () => {
+  let state = createGameState({
+    mode: 'local',
+    players: [
+      { id: 'p1', name: 'P1', color: 'red' },
+      { id: 'p2', name: 'P2', color: 'yellow' },
+    ],
+  });
+  state.players[0].tokens[0] = 5;
+
+  let res = applyDiceRoll(state, 0, 6);
+  res = applyTokenMove(res.state, 0, 0);
+  assert.equal(res.state.currentTurnIndex, 0);
+
+  res = applyDiceRoll(res.state, 0, 6);
+  res = applyTokenMove(res.state, 0, 0);
+  assert.equal(res.state.currentTurnIndex, 0);
+
+  res = applyDiceRoll(res.state, 0, 6);
+  assert.equal(res.event.type, 'THREE_SIXES');
+  assert.equal(res.state.currentTurnIndex, 1);
+  assert.equal(res.state.phase, 'ROLL');
+});
+
+test('Capture sends opponent back to yard on non-safe squares and respects safe zones', () => {
+  let state = createGameState({
+    mode: 'local',
+    players: [
+      { id: 'p1', name: 'P1', color: 'red' },
+      { id: 'p2', name: 'P2', color: 'green' },
+    ],
+  });
+
+  // Green start is track 13; Green progress 2 => track 15 (non-safe).
+  // Red starts at 0 => Red progress 10 + roll 5 => progress 15 => track 15 (capture!)
+  state.players[0].tokens[0] = 10;
+  state.players[1].tokens[0] = 2;
+
+  let res = applyDiceRoll(state, 0, 5);
+  res = applyTokenMove(res.state, 0, 0);
+  assert.equal(res.event.captured.length, 1);
+  assert.equal(res.state.players[1].tokens[0], -1);
+  assert.equal(res.event.bonusTurn, true);
+
+  // Now test Safe Zone at track 8 (Red progress 8)
+  let safeState = createGameState({
+    mode: 'local',
+    players: [
+      { id: 'p1', name: 'P1', color: 'red' },
+      { id: 'p2', name: 'P2', color: 'blue' },
+    ],
+  });
+  // Blue start is 39. (39 + 21) % 52 = 60 % 52 = 8 (star safe!)
+  assert.equal(getTrackIndex('blue', 21), 8);
+  safeState.players[0].tokens[0] = 4;
+  safeState.players[1].tokens[0] = 21;
+
+  res = applyDiceRoll(safeState, 0, 4);
+  res = applyTokenMove(res.state, 0, 0);
+  assert.equal(res.event.captured.length, 0);
+  assert.equal(res.state.players[1].tokens[0], 21);
+});
+
+test('Exact roll required for Home and first player with 4 tokens home wins', () => {
+  let state = createGameState({
+    mode: 'local',
+    players: [
+      { id: 'p1', name: 'P1', color: 'red' },
+      { id: 'p2', name: 'P2', color: 'yellow' },
+    ],
+  });
+  state.players[0].tokens = [56, 56, 56, 53];
+
+  // Rolling 5 exceeds 56 -> no moves
+  let res = applyDiceRoll(state, 0, 5);
+  assert.equal(res.event.type, 'NO_MOVES');
+
+  // Rolling 3 reaches 56 -> P1 wins!
+  state.currentTurnIndex = 0;
+  state.phase = 'ROLL';
+  res = applyDiceRoll(state, 0, 3);
+  res = applyTokenMove(res.state, 0, 3);
+  assert.equal(res.event.gameFinished, true);
+  assert.equal(res.state.phase, 'FINISHED');
+  assert.equal(res.state.winnerId, 'p1');
+  assert.equal(res.state.rankings[0].id, 'p1');
+});
+
+test('Hard AI prefers capturing opponent or reaching home', () => {
+  let state = createGameState({
+    mode: 'single',
+    players: [
+      { id: 'p1', name: 'Human', color: 'red' },
+      { id: 'ai1', name: 'Hard Bot', color: 'green', isAI: true, aiDifficulty: 'hard' },
+    ],
+  });
+  state.currentTurnIndex = 1;
+  state.players[1].tokens = [10, 52, -1, -1]; // token 1 at 52 can reach 56 on roll 4!
+  const res = applyDiceRoll(state, 1, 4);
+  const chosen = chooseAIMove(res.state, 1);
+  assert.equal(chosen, 1);
+});
