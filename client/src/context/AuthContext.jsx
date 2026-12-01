@@ -76,6 +76,7 @@ export function AuthProvider({ children }) {
     confirmPassword,
     avatar,
     photo,
+    photoUploadToken,
   }) => {
     const data = await apiRequest('/api/auth/register', {
       method: 'POST',
@@ -89,6 +90,7 @@ export function AuthProvider({ children }) {
         confirmPassword,
         avatar,
         photo,
+        photoUploadToken,
       }),
     });
     setStoredToken(data.token);

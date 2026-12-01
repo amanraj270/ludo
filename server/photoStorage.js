@@ -4,9 +4,13 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const uploadsDir = path.resolve(__dirname, '../data/uploads/users');
+const pendingDir = path.resolve(__dirname, '../data/uploads/pending');
 
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
+}
+if (!fs.existsSync(pendingDir)) {
+  fs.mkdirSync(pendingDir, { recursive: true });
 }
 
 const MAX_PHOTO_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -35,11 +39,7 @@ function matchesImageMagicBytes(buf, ext) {
   return false;
 }
 
-/**
- * Validates a data-URI camera photograph, verifies magic bytes & size,
- * and saves it outside public web roots under data/uploads/users/.
- */
-export function saveCapturedPhoto(userId, photoDataUrl) {
+function parseAndValidatePhotoDataUrl(photoDataUrl) {
   if (typeof photoDataUrl !== 'string' || !photoDataUrl.startsWith('data:image/')) {
     throw new Error('A valid camera photograph (JPEG, PNG, or WebP) is required.');
   }
@@ -64,11 +64,59 @@ export function saveCapturedPhoto(userId, photoDataUrl) {
     throw new Error('Uploaded file content does not match a valid image.');
   }
 
+  return { ext, buffer };
+}
+
+/**
+ * Validates a data-URI camera photograph, verifies magic bytes & size,
+ * and saves it outside public web roots under data/uploads/users/.
+ */
+export function saveCapturedPhoto(userId, photoDataUrl) {
+  const { ext, buffer } = parseAndValidatePhotoDataUrl(photoDataUrl);
   const safeId = String(userId).replace(/[^a-zA-Z0-9_-]/g, '');
   const filename = `${safeId}.${ext}`;
   const fullPath = path.join(uploadsDir, filename);
   fs.writeFileSync(fullPath, buffer);
   return filename;
+}
+
+export function savePendingPhoto(uploadId, photoDataUrl) {
+  const { ext, buffer } = parseAndValidatePhotoDataUrl(photoDataUrl);
+  const safeId = String(uploadId).replace(/[^a-zA-Z0-9_-]/g, '');
+  const filename = `${safeId}.${ext}`;
+  const fullPath = path.join(pendingDir, filename);
+  fs.writeFileSync(fullPath, buffer);
+  return filename;
+}
+
+export function promotePendingPhotoToUser(pendingFilename, userId) {
+  if (!pendingFilename) return null;
+  const safePending = path.basename(pendingFilename);
+  const srcPath = path.join(pendingDir, safePending);
+  if (!srcPath.startsWith(pendingDir) || !fs.existsSync(srcPath)) {
+    return null;
+  }
+  const ext = path.extname(safePending).replace('.', '') || 'jpg';
+  const safeUserId = String(userId).replace(/[^a-zA-Z0-9_-]/g, '');
+  const destFilename = `${safeUserId}.${ext}`;
+  const destPath = path.join(uploadsDir, destFilename);
+  fs.renameSync(srcPath, destPath);
+  return destFilename;
+}
+
+export function deletePendingPhoto(pendingFilename) {
+  try {
+    if (!pendingFilename) return false;
+    const safePending = path.basename(pendingFilename);
+    const fullPath = path.join(pendingDir, safePending);
+    if (fullPath.startsWith(pendingDir) && fs.existsSync(fullPath)) {
+      fs.unlinkSync(fullPath);
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 export function resolvePhotoFullPath(filename) {

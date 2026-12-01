@@ -179,7 +179,7 @@ function AdminPortalRouter({ pathname, onPathChange }) {
   );
 }
 
-function AppShell() {
+function AppShell({ onOpenAdmin }) {
   const { activePlayer } = useAuth();
   const { room, connected, joinRoom, rematch, announcement, dismissAnnouncement } = useSocket();
 
@@ -193,13 +193,17 @@ function AppShell() {
   const [isOnlineMatch, setIsOnlineMatch] = useState(false);
 
   const navigate = useCallback((nextScreen, opts = {}) => {
+    if (nextScreen === 'admin') {
+      onOpenAdmin?.();
+      return;
+    }
     if (opts.tab) setModeTab(opts.tab);
     if (opts.authTab) setAuthTab(opts.authTab);
     else if (nextScreen === 'auth') setAuthTab('login');
     if (opts.code) setInviteCode(opts.code);
     setScreen(nextScreen);
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, []);
+  }, [onOpenAdmin]);
 
   // Support shareable invite links like /?room=ABCDEF
   useEffect(() => {
@@ -357,7 +361,13 @@ function AppShell() {
       </main>
 
       <footer className="border-t border-slate-200/70 dark:border-slate-800/70 py-4 px-4 text-center text-xs text-slate-500 dark:text-slate-400">
-        Ludo Royale • Classic & Online Arena
+        Ludo Royale • Admin:{' '}
+        <button
+          onClick={onOpenAdmin}
+          className="font-bold text-amber-500 hover:underline cursor-pointer"
+        >
+          AMAN
+        </button>
       </footer>
     </div>
   );
@@ -372,6 +382,12 @@ export default function App() {
     return () => window.removeEventListener('popstate', handlePop);
   }, []);
 
+  const openAdminPortal = useCallback(() => {
+    window.history.pushState({}, '', ADMIN_LOGIN_PATH);
+    setPathname(ADMIN_LOGIN_PATH);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
   if (isAdminRoutePath(pathname)) {
     return <AdminPortalRouter pathname={pathname} onPathChange={setPathname} />;
   }
@@ -380,7 +396,7 @@ export default function App() {
     <SettingsProvider>
       <AuthProvider>
         <SocketProvider>
-          <AppShell />
+          <AppShell onOpenAdmin={openAdminPortal} />
         </SocketProvider>
       </AuthProvider>
     </SettingsProvider>

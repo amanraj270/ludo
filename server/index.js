@@ -31,9 +31,16 @@ import {
   getLoginAttemptState,
   recordFailedLoginAttempt,
   clearLoginAttempts,
+  createPendingUpload,
+  getPendingUpload,
+  consumePendingUpload,
+  getExpiredPendingUploads,
 } from './db.js';
 import {
   saveCapturedPhoto,
+  savePendingPhoto,
+  promotePendingPhotoToUser,
+  deletePendingPhoto,
   resolvePhotoFullPath,
   deleteStoredPhoto,
 } from './photoStorage.js';
@@ -83,6 +90,41 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+app.post('/api/auth/upload-photo', (req, res) => {
+  try {
+    // Clean up expired uncompleted pending uploads
+    const expired = getExpiredPendingUploads(30 * 60 * 1000);
+    for (const row of expired) {
+      deletePendingPhoto(row.filename);
+    }
+
+    const { photo } = req.body || {};
+    if (!photo) {
+      return res.status(400).json({ error: 'Captured photograph is required.' });
+    }
+
+    const uploadId = `up-${crypto.randomUUID()}`;
+    let filename;
+    try {
+      filename = savePendingPhoto(uploadId, photo);
+    } catch (photoErr) {
+      return res.status(400).json({ error: photoErr.message || 'Invalid photograph.' });
+    }
+
+    createPendingUpload({ id: uploadId, filename });
+    const photoUploadToken = signToken({ uploadId, purpose: 'reg_photo' }, 1800);
+    res.status(201).json({
+      ok: true,
+      uploadId,
+      photoUploadToken,
+      message: 'Photograph uploaded successfully.',
+    });
+  } catch (err) {
+    console.error('Upload photo error:', err);
+    res.status(500).json({ error: 'Photograph upload failed. Please retry.' });
+  }
+});
+
 app.post('/api/auth/register', (req, res) => {
   try {
     const {
@@ -95,6 +137,7 @@ app.post('/api/auth/register', (req, res) => {
       confirmPassword,
       avatar,
       photo,
+      photoUploadToken,
     } = req.body || {};
 
     const cleanFullName = String(fullName || displayName || '').trim();
@@ -126,16 +169,33 @@ app.post('/api/auth/register', (req, res) => {
     if (getUserWithPasswordByIdentifier(cleanEmail)) {
       return res.status(409).json({ error: 'Email is already registered.' });
     }
-    if (!photo) {
-      return res.status(400).json({ error: 'A live camera photograph is required to complete registration.' });
+    if (!photoUploadToken && !photo) {
+      return res.status(400).json({ error: 'An automatically captured and uploaded camera photograph is required.' });
     }
 
     const userId = `user-${crypto.randomUUID()}`;
-    let photoPath;
-    try {
-      photoPath = saveCapturedPhoto(userId, photo);
-    } catch (photoErr) {
-      return res.status(400).json({ error: photoErr.message || 'Invalid camera photograph.' });
+    let photoPath = null;
+
+    if (photoUploadToken) {
+      const decodedUpload = verifyToken(String(photoUploadToken));
+      if (!decodedUpload || decodedUpload.purpose !== 'reg_photo' || !decodedUpload.uploadId) {
+        return res.status(400).json({ error: 'Photo upload session expired or invalid. Please retry camera verification.' });
+      }
+      const pending = getPendingUpload(decodedUpload.uploadId);
+      if (!pending || pending.consumed) {
+        return res.status(400).json({ error: 'Uploaded photograph was already used or expired. Please retry.' });
+      }
+      photoPath = promotePendingPhotoToUser(pending.filename, userId);
+      if (!photoPath) {
+        return res.status(400).json({ error: 'Uploaded photograph file not found. Please retry camera verification.' });
+      }
+      consumePendingUpload(pending.id);
+    } else {
+      try {
+        photoPath = saveCapturedPhoto(userId, photo);
+      } catch (photoErr) {
+        return res.status(400).json({ error: photoErr.message || 'Invalid camera photograph.' });
+      }
     }
 
     const user = createUser({

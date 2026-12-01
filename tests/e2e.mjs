@@ -88,7 +88,27 @@ async function run() {
     assert.equal(fakePhotoRes.status, 400);
     console.log('✓ Rejected missing/invalid camera photographs');
 
-    // Valid registration with live camera photo
+    // Automatic photo upload endpoint: reject invalid image, accept valid JPEG
+    const badUploadRes = await fetch(`${BASE}/api/auth/upload-photo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        photo: `data:image/jpeg;base64,${Buffer.from('not-an-image-payload').toString('base64')}`,
+      }),
+    });
+    assert.equal(badUploadRes.status, 400);
+
+    const autoUploadRes = await fetch(`${BASE}/api/auth/upload-photo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ photo: validPhotoDataUrl }),
+    });
+    assert.equal(autoUploadRes.status, 201);
+    const autoUploadData = await autoUploadRes.json();
+    assert.ok(autoUploadData.photoUploadToken);
+    console.log('✓ Automatic camera photo upload endpoint verified');
+
+    // Valid registration linked to automatically uploaded photo token
     const regRes = await fetch(`${BASE}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -101,7 +121,7 @@ async function run() {
         password: 'password123',
         confirmPassword: 'password123',
         avatar: 'dragon',
-        photo: validPhotoDataUrl,
+        photoUploadToken: autoUploadData.photoUploadToken,
       }),
     });
     assert.equal(regRes.status, 201);
@@ -110,7 +130,24 @@ async function run() {
     assert.equal(regData.user.fullName, 'Test Champ');
     assert.equal(regData.user.hasPhoto, true);
     assert.equal(regData.user.status, 'active');
-    console.log('✓ Camera-based registration passed');
+    console.log('✓ Registration linked to automatic photo upload passed');
+
+    // Reusing consumed photoUploadToken must fail (400)
+    const reuseTokenRes = await fetch(`${BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'Reuse User',
+        username: `reuse_${uniq}`,
+        email: `reuse_${uniq}@example.com`,
+        mobile: '+91 9876543210',
+        password: 'password123',
+        confirmPassword: 'password123',
+        photoUploadToken: autoUploadData.photoUploadToken,
+      }),
+    });
+    assert.equal(reuseTokenRes.status, 400);
+    console.log('✓ Single-use photoUploadToken enforcement verified');
 
     // Prevent duplicate email
     const dupEmailRes = await fetch(`${BASE}/api/auth/register`, {

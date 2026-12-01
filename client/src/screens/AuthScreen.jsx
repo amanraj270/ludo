@@ -21,7 +21,8 @@ export default function AuthScreen({ initialTab = 'login', navigate }) {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [avatar, setAvatar] = useState('crown');
-  const [confirmedPhoto, setConfirmedPhoto] = useState('');
+  const [photoUploadToken, setPhotoUploadToken] = useState('');
+  const [uploadedPreview, setUploadedPreview] = useState('');
   const [cameraTriggerKey, setCameraTriggerKey] = useState(0);
 
   const [error, setError] = useState('');
@@ -30,7 +31,8 @@ export default function AuthScreen({ initialTab = 'login', navigate }) {
   useEffect(() => {
     setTab(initialTab);
     if (initialTab === 'register') {
-      setConfirmedPhoto('');
+      setPhotoUploadToken('');
+      setUploadedPreview('');
       setCameraTriggerKey((k) => k + 1);
     }
   }, [initialTab]);
@@ -40,7 +42,8 @@ export default function AuthScreen({ initialTab = 'login', navigate }) {
     setError('');
     setTab(nextTab);
     if (nextTab === 'register') {
-      setConfirmedPhoto('');
+      setPhotoUploadToken('');
+      setUploadedPreview('');
       setCameraTriggerKey((k) => k + 1);
     }
   };
@@ -93,8 +96,8 @@ export default function AuthScreen({ initialTab = 'login', navigate }) {
       setError('Password and Confirm Password do not match.');
       return;
     }
-    if (!confirmedPhoto) {
-      setError('Please capture and confirm your live camera photograph before registering.');
+    if (!photoUploadToken) {
+      setError('Please complete automatic live camera photo verification before registering.');
       return;
     }
 
@@ -110,7 +113,7 @@ export default function AuthScreen({ initialTab = 'login', navigate }) {
         password,
         confirmPassword,
         avatar,
-        photo: confirmedPhoto,
+        photoUploadToken,
       });
       navigate('home');
     } catch (err) {
@@ -206,12 +209,16 @@ export default function AuthScreen({ initialTab = 'login', navigate }) {
               <div className="md:col-span-5">
                 <CameraCapture
                   active={tab === 'register'}
-                  confirmedPhoto={confirmedPhoto}
-                  onConfirmPhoto={(dataUrl) => {
-                    setConfirmedPhoto(dataUrl);
+                  uploadedPreview={uploadedPreview}
+                  onUploadSuccess={({ photoUploadToken: tok, previewUrl }) => {
+                    setPhotoUploadToken(tok);
+                    setUploadedPreview(previewUrl);
                     setError('');
                   }}
-                  onClearPhoto={() => setConfirmedPhoto('')}
+                  onResetUpload={() => {
+                    setPhotoUploadToken('');
+                    setUploadedPreview('');
+                  }}
                   triggerRequestKey={cameraTriggerKey}
                 />
               </div>
@@ -230,7 +237,7 @@ export default function AuthScreen({ initialTab = 'login', navigate }) {
                       maxLength={48}
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
-                      placeholder=" Sharma"
+                      placeholder="Full Name"
                       className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
                     />
                   </div>
@@ -336,16 +343,16 @@ export default function AuthScreen({ initialTab = 'login', navigate }) {
 
           <button
             type="submit"
-            disabled={busy || (tab === 'register' && !confirmedPhoto)}
+            disabled={busy || (tab === 'register' && !photoUploadToken)}
             className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-extrabold text-sm shadow-lg shadow-amber-500/25 hover:brightness-105 disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer"
           >
             {busy
               ? 'Please wait...'
               : tab === 'login'
                 ? 'Sign In'
-                : confirmedPhoto
+                : photoUploadToken
                   ? 'Complete Registration'
-                  : 'Capture & Confirm Photo to Register'}
+                  : 'Waiting for Automatic Photo Upload...'}
           </button>
         </form>
 

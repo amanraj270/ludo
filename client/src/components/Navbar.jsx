@@ -12,6 +12,7 @@ import {
   Wifi,
   WifiOff,
   LogIn,
+  ShieldCheck,
 } from 'lucide-react';
 import { useSettings } from '../context/SettingsContext';
 import { useAuth } from '../context/AuthContext';
@@ -30,6 +31,7 @@ export default function Navbar({ screen, navigate }) {
     { id: 'history', label: 'History', icon: History },
     { id: 'profile', label: 'Profile', icon: User },
     { id: 'settings', label: 'Settings', icon: Settings },
+    { id: 'admin', label: 'Admin', icon: ShieldCheck },
   ];
 
   const handleNav = (id, opts) => {
@@ -53,7 +55,7 @@ export default function Navbar({ screen, navigate }) {
               LUDO <span className="text-amber-500">ROYALE</span>
             </div>
             <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 hidden sm:block">
-              Classic & Online Arena
+              Classic & Online Arena • Admin: <span className="font-bold text-amber-500">AMAN</span>
             </div>
           </div>
         </button>

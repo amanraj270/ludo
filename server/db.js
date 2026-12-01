@@ -84,6 +84,13 @@ db.exec(`
     first_attempt_at INTEGER NOT NULL,
     locked_until INTEGER NOT NULL DEFAULT 0
   );
+
+  CREATE TABLE IF NOT EXISTS pending_photo_uploads (
+    id TEXT PRIMARY KEY,
+    filename TEXT NOT NULL,
+    consumed INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  );
 `);
 
 // Safe column migrations for existing databases
@@ -193,6 +200,33 @@ export function recordFailedLoginAttempt(
 
 export function clearLoginAttempts(attemptKey) {
   db.prepare(`DELETE FROM admin_login_attempts WHERE attempt_key = ?`).run(attemptKey);
+}
+
+export function createPendingUpload({ id, filename }) {
+  db.prepare(`
+    INSERT INTO pending_photo_uploads (id, filename, consumed, created_at)
+    VALUES (?, ?, 0, ?)
+  `).run(id, filename, Date.now());
+}
+
+export function getPendingUpload(id) {
+  return db.prepare(`
+    SELECT id, filename, consumed, created_at AS createdAt
+    FROM pending_photo_uploads WHERE id = ?
+  `).get(id) || null;
+}
+
+export function consumePendingUpload(id) {
+  db.prepare(`UPDATE pending_photo_uploads SET consumed = 1 WHERE id = ?`).run(id);
+}
+
+export function getExpiredPendingUploads(maxAgeMs = 30 * 60 * 1000) {
+  const cutoff = Date.now() - maxAgeMs;
+  const rows = db.prepare(`
+    SELECT id, filename FROM pending_photo_uploads WHERE created_at < ?
+  `).all(cutoff);
+  db.prepare(`DELETE FROM pending_photo_uploads WHERE created_at < ?`).run(cutoff);
+  return rows;
 }
 
 export function getAdminConfig(key) {
