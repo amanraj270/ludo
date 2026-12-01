@@ -19,6 +19,7 @@ import AdminLoginScreen from './screens/AdminLoginScreen';
 import AdminScreen from './screens/AdminScreen';
 import { Megaphone, X, KeyRound, AlertCircle } from 'lucide-react';
 import { detectDeviceInfo } from './utils/deviceDetector';
+import { activityTracker } from './utils/activityTracker';
 
 const ADMIN_SESSION_KEY = 'ludo_royale_admin_session_token';
 const ADMIN_LOGIN_PATH = '/admin-secure-login';
@@ -334,6 +335,16 @@ function AppShell({ onOpenAdmin }) {
       cancelled = true;
     };
   }, [user?.id, authToken]);
+
+  // Automatic visitor duration & page-wise activity tracking
+  useEffect(() => {
+    activityTracker.setAuthToken(authToken);
+    activityTracker.start(screen, authToken);
+  }, [authToken]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    activityTracker.setPage(screen);
+  }, [screen]);
 
   const navigate = useCallback((nextScreen, opts = {}) => {
     if (nextScreen === 'admin') {

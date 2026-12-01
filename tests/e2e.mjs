@@ -684,6 +684,116 @@ async function run() {
     assert.ok(deviceCsvText.includes('SM-S918B'));
     console.log('✓ Automatic device tracking, Admin Device Monitoring, and CSV export verified');
 
+    // Visitor Duration & Activity Tracking + Real-Time Admin Socket.IO Monitoring
+    const adminMonitorSocket = io(BASE, { transports: ['websocket'] });
+    await new Promise((r) => adminMonitorSocket.on('connect', r));
+
+    // Reject non-admin subscription
+    const badSub = await emitAck(adminMonitorSocket, 'admin:subscribe', freshUserAuth.token);
+    assert.ok(badSub.error);
+
+    // Valid Admin subscription
+    const goodSub = await emitAck(adminMonitorSocket, 'admin:subscribe', newAuth.token);
+    assert.equal(goodSub.ok, true);
+
+    const liveActivityPromise = new Promise((resolve) => {
+      adminMonitorSocket.once('admin:visitor_activity', (payload) => resolve(payload));
+    });
+
+    const sesId = `ses-${uniq}-1`;
+    const actStartRes = await fetch(`${BASE}/api/visitors/activity/start`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${freshUserAuth.token}`,
+      },
+      body: JSON.stringify({
+        sessionId: sesId,
+        visitorId: visId,
+        deviceModel: 'SM-S918B',
+        brand: 'Samsung',
+        currentPage: 'home',
+      }),
+    });
+    assert.equal(actStartRes.status, 201);
+
+    // Duplicate start with same sessionId must NOT create duplicate session rows
+    const dupStartRes = await fetch(`${BASE}/api/visitors/activity/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: sesId, visitorId: visId, currentPage: 'home' }),
+    });
+    assert.equal(dupStartRes.status, 201);
+
+    const liveActPayload = await liveActivityPromise;
+    assert.ok(liveActPayload.stats.currentlyActiveVisitors >= 1);
+
+    const hbRes = await fetch(`${BASE}/api/visitors/activity/heartbeat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${freshUserAuth.token}`,
+      },
+      body: JSON.stringify({
+        sessionId: sesId,
+        visitorId: visId,
+        activeMs: 42000,
+        inactiveMs: 8000,
+        isPaused: true,
+        currentPage: 'board',
+        pageDurations: { home: 12000, board: 30000 },
+      }),
+    });
+    assert.equal(hbRes.status, 200);
+
+    // Beacon-style text/plain end request
+    const endRes = await fetch(`${BASE}/api/visitors/activity/end`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+      body: JSON.stringify({
+        sessionId: sesId,
+        visitorId: visId,
+        authToken: freshUserAuth.token,
+        activeMs: 50000,
+        inactiveMs: 10000,
+        currentPage: 'board',
+        pageDurations: { home: 12000, board: 38000 },
+      }),
+    });
+    assert.equal(endRes.status, 200);
+
+    // Non-admin blocked from Admin Activity Analytics
+    const nonAdminAct = await fetch(`${BASE}/api/admin/activity/overview`, {
+      headers: { Authorization: `Bearer ${freshUserAuth.token}` },
+    });
+    assert.equal(nonAdminAct.status, 403);
+
+    const actOvRes = await fetch(`${BASE}/api/admin/activity/overview`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(actOvRes.status, 200);
+    const actOvJson = await actOvRes.json();
+    const visRow = actOvJson.visitors.find((v) => v.visitorId === visId);
+    assert.ok(visRow);
+    assert.equal(visRow.totalTimeMs, 60000);
+    assert.equal(visRow.sessionCount, 1);
+
+    const visDetailRes = await fetch(`${BASE}/api/admin/activity/visitor/${encodeURIComponent(visId)}`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(visDetailRes.status, 200);
+    const visDetailJson = await visDetailRes.json();
+    assert.equal(visDetailJson.metrics.lifetimeMs, 60000);
+    assert.equal(visDetailJson.metrics.activeLifetimeMs, 50000);
+    assert.equal(visDetailJson.metrics.inactiveLifetimeMs, 10000);
+    assert.equal(visDetailJson.pageBreakdown[0].page, 'board');
+    assert.equal(visDetailJson.pageBreakdown[0].durationMs, 38000);
+    assert.equal(visDetailJson.sessions.length, 1);
+    assert.equal(visDetailJson.sessions[0].isActive, false);
+
+    adminMonitorSocket.disconnect();
+    console.log('✓ Visitor duration tracking, active/inactive split, page breakdown, and Admin Socket.IO monitoring verified');
+
     // Audit Logs & Password Update History
     const pwMgmtAfter = await fetch(`${BASE}/api/admin/password-management`, {
       headers: { Authorization: `Bearer ${newAuth.token}` },

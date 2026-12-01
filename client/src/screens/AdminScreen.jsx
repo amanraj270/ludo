@@ -38,12 +38,25 @@ import {
   Smartphone,
   Monitor,
   Tablet,
+  Activity,
+  Clock,
 } from 'lucide-react';
+import { io } from 'socket.io-client';
 import { COLOR_META } from '@shared/ludoEngine';
 import AvatarBadge from '../components/AvatarBadge';
 import { soundManager } from '../utils/soundManager';
 
 const PAGE_SIZE = 8;
+
+function formatDuration(ms) {
+  const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m ${secs}s`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
 
 async function adminFetch(path, token, options = {}) {
   const res = await fetch(path, {
@@ -80,6 +93,11 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
   const [deviceOsFilter, setDeviceOsFilter] = useState('all');
   const [deviceVisitorFilter, setDeviceVisitorFilter] = useState('all'); // 'all' | 'new' | 'returning'
   const [detailDevice, setDetailDevice] = useState(null);
+  const [activityOverview, setActivityOverview] = useState(null);
+  const [activitySearch, setActivitySearch] = useState('');
+  const [visitorDetail, setVisitorDetail] = useState(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [nowTick, setNowTick] = useState(Date.now());
   const [loading, setLoading] = useState(false);
 
   // User Gallery filters & pagination
@@ -119,7 +137,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
       if (!tk) return;
       setLoading(true);
       try {
-        const [ov, rm, us, mt, al, pm, dv] = await Promise.all([
+        const [ov, rm, us, mt, al, pm, dv, act] = await Promise.all([
           adminFetch('/api/admin/overview', tk),
           adminFetch('/api/admin/rooms', tk),
           adminFetch('/api/admin/users', tk),
@@ -127,6 +145,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
           adminFetch('/api/admin/audit-logs', tk),
           adminFetch('/api/admin/password-management', tk),
           adminFetch('/api/admin/devices', tk),
+          adminFetch('/api/admin/activity/overview', tk),
         ]);
         setOverview(ov);
         setRooms(rm.rooms || []);
@@ -137,6 +156,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
         setPwHistory(pm.history || []);
         setDevices(dv.devices || []);
         setDeviceStats(dv.stats || null);
+        setActivityOverview(act || null);
       } catch (err) {
         if (err.status === 401 || err.status === 403) {
           onSessionExpired?.(err.message || 'Admin session expired.');
@@ -155,6 +175,47 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
       loadAll();
     }
   }, [adminToken, loadAll]);
+
+  // Real-time Socket.IO subscription for live visitor activity monitoring
+  useEffect(() => {
+    if (!adminToken) return;
+    const socket = io({
+      transports: ['websocket', 'polling'],
+      reconnection: true,
+    });
+    socket.on('connect', () => {
+      socket.emit('admin:subscribe', adminToken, (res) => {
+        if (res?.overview) setActivityOverview(res.overview);
+      });
+    });
+    socket.on('admin:visitor_activity', (nextOverview) => {
+      if (nextOverview) setActivityOverview(nextOverview);
+    });
+    return () => {
+      socket.emit('admin:unsubscribe');
+      socket.disconnect();
+    };
+  }, [adminToken]);
+
+  // 1-second UI ticker for live elapsed time on active visitor cards
+  useEffect(() => {
+    if (tab !== 'activity') return;
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [tab]);
+
+  const handleOpenVisitorDetail = async (visitorId) => {
+    soundManager.playClick();
+    setDetailLoading(true);
+    try {
+      const data = await adminFetch(`/api/admin/activity/visitor/${encodeURIComponent(visitorId)}`, adminToken);
+      setVisitorDetail(data);
+    } catch (err) {
+      showToast('error', err.message || 'Could not load visitor activity history');
+    } finally {
+      setDetailLoading(false);
+    }
+  };
 
   useEffect(() => {
     setPage(1);
@@ -579,6 +640,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
           { id: 'users', label: `User Photo Gallery (${users.length})` },
           { id: 'passwords', label: `Password Management (${pwUsers.length})` },
           { id: 'devices', label: `Device Monitoring (${devices.length})` },
+          { id: 'activity', label: `Visitor Activity (${activityOverview?.stats?.currentlyActiveVisitors ?? 0} Live)` },
           { id: 'rooms', label: `Live Rooms (${rooms.length})` },
           { id: 'matches', label: `Match Logs (${matches.length})` },
           { id: 'audit', label: `Registration & Audit Logs (${auditLogs.length})` },
@@ -1188,6 +1250,207 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
                           </td>
                           <td className="py-3.5 pl-3 text-right text-slate-400 whitespace-nowrap">
                             {new Date(d.lastVisitAt).toLocaleString()}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
+          </div>
+        </div>
+      )}
+
+      {/* TAB: VISITOR TIME & ACTIVITY ANALYTICS */}
+      {tab === 'activity' && activityOverview && (
+        <div className="space-y-6">
+          {/* 7 Analytics KPI Cards */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+            {[
+              { label: 'Total Visitors', val: activityOverview.stats.totalVisitors, color: 'text-white' },
+              { label: 'Currently Active', val: activityOverview.stats.currentlyActiveVisitors, color: 'text-emerald-400', pulse: true },
+              { label: 'Total Visits', val: activityOverview.stats.totalVisits, color: 'text-sky-400' },
+              { label: 'Avg Time Spent', val: formatDuration(activityOverview.stats.averageTimeSpentMs), color: 'text-amber-400' },
+              { label: 'Total Engagement', val: formatDuration(activityOverview.stats.totalEngagementMs), color: 'text-purple-400' },
+              { label: 'New Visitors', val: activityOverview.stats.newVisitors, color: 'text-cyan-400' },
+              { label: 'Returning Visitors', val: activityOverview.stats.returningVisitors, color: 'text-orange-400' },
+            ].map((card) => (
+              <div
+                key={card.label}
+                className="rounded-2xl bg-slate-900 border border-slate-800 p-4"
+              >
+                <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-slate-400">
+                  <span>{card.label}</span>
+                  {card.pulse && <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />}
+                </div>
+                <div className={`font-display text-xl font-black mt-1 ${card.color}`}>
+                  {card.val}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Real-Time Currently Active Visitors */}
+          <div className="rounded-3xl bg-slate-900 border border-slate-800 p-5 sm:p-6 shadow-md space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 font-display font-black text-base text-white">
+                <Activity className="w-5 h-5 text-emerald-400" />
+                <span>Real-Time Active Visitors ({activityOverview.activeSessions.length})</span>
+              </div>
+              <span className="text-[11px] font-semibold text-slate-400">
+                Live via Socket.IO
+              </span>
+            </div>
+
+            {activityOverview.activeSessions.length === 0 ? (
+              <div className="py-6 text-center text-xs text-slate-400">
+                No visitors are actively browsing right now.
+              </div>
+            ) : (
+              <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {activityOverview.activeSessions.map((s) => {
+                  const liveElapsed = Math.max(s.totalMs, nowTick - s.startedAt);
+                  return (
+                    <div
+                      key={s.sessionId}
+                      onClick={() => handleOpenVisitorDetail(s.visitorId)}
+                      className="p-4 rounded-2xl bg-slate-950/70 border border-slate-800 hover:border-emerald-500/50 cursor-pointer transition space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-xs text-white truncate">
+                          {s.username ? `@${s.username}` : 'Guest Visitor'}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
+                            s.isPaused
+                              ? 'bg-amber-500/15 text-amber-400'
+                              : 'bg-emerald-500/15 text-emerald-400'
+                          }`}
+                        >
+                          {s.isPaused ? 'Paused / Tab Hidden' : 'Active'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-400 truncate">{s.visitorId}</div>
+                      <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-800">
+                        <span className="text-slate-400">
+                          Page: <strong className="text-sky-400">{s.currentPage}</strong>
+                        </span>
+                        <span className="font-mono font-black text-emerald-400 flex items-center gap-1">
+                          <Clock className="w-3 h-3" /> {formatDuration(liveElapsed)}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 truncate">
+                        {s.brand} {s.deviceModel} • Active: {formatDuration(s.activeMs)}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Individual User Activity Table */}
+          <div className="rounded-3xl bg-slate-900 border border-slate-800 p-5 sm:p-6 shadow-md space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-lg font-black text-white">
+                  Visitor Time & Activity History
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Click any visitor row to inspect today/week/month/lifetime duration, page-wise breakdown, and visit logs.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 min-w-[240px]">
+                <Search className="w-4 h-4 text-slate-400 shrink-0" />
+                <input
+                  type="text"
+                  value={activitySearch}
+                  onChange={(e) => setActivitySearch(e.target.value)}
+                  placeholder="Search User ID, Visitor ID, Username, Device..."
+                  className="flex-1 bg-transparent text-xs text-white focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {(() => {
+              const q = activitySearch.trim().toLowerCase();
+              const filteredVisitors = activityOverview.visitors.filter((v) => {
+                if (!q) return true;
+                return (
+                  v.visitorId?.toLowerCase().includes(q) ||
+                  v.userId?.toLowerCase().includes(q) ||
+                  v.username?.toLowerCase().includes(q) ||
+                  v.deviceModel?.toLowerCase().includes(q) ||
+                  v.brand?.toLowerCase().includes(q)
+                );
+              });
+
+              if (filteredVisitors.length === 0) {
+                return (
+                  <div className="py-10 text-center text-sm text-slate-400">
+                    No visitor activity records recorded yet.
+                  </div>
+                );
+              }
+
+              return (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-800 text-[11px] uppercase text-slate-400">
+                        <th className="py-3 pr-4">User ID</th>
+                        <th className="py-3 px-3">Username</th>
+                        <th className="py-3 px-3">Device</th>
+                        <th className="py-3 px-3">Total Visits</th>
+                        <th className="py-3 px-3">Total Time</th>
+                        <th className="py-3 pl-3 text-right">Last Visit</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {filteredVisitors.map((v) => (
+                        <tr
+                          key={v.visitorId}
+                          onClick={() => handleOpenVisitorDetail(v.visitorId)}
+                          className="hover:bg-slate-800/50 cursor-pointer transition"
+                          title="Click for complete visit history & time analytics"
+                        >
+                          <td className="py-3.5 pr-4">
+                            <div className="flex items-center gap-2">
+                              {v.isCurrentlyActive && (
+                                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                              )}
+                              <span className="font-mono font-bold text-amber-400">
+                                {v.userId || v.visitorId}
+                              </span>
+                            </div>
+                            {v.userId && (
+                              <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                                {v.visitorId}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-3 font-bold">
+                            {v.username ? (
+                              <span className="text-emerald-400">@{v.username}</span>
+                            ) : (
+                              <span className="text-slate-400">Guest</span>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-3 text-slate-300">
+                            {v.brand} {v.deviceModel}
+                          </td>
+                          <td className="py-3.5 px-3 font-bold text-sky-400">
+                            {v.totalVisits}
+                          </td>
+                          <td className="py-3.5 px-3 font-mono font-bold text-white">
+                            {formatDuration(v.totalTimeMs)}
+                            <div className="text-[10px] text-slate-400 font-normal">
+                              Avg: {formatDuration(v.avgSessionMs)}
+                            </div>
+                          </td>
+                          <td className="py-3.5 pl-3 text-right text-slate-400 whitespace-nowrap">
+                            {new Date(v.lastVisitAt).toLocaleString()}
                           </td>
                         </tr>
                       ))}
@@ -1864,6 +2127,155 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
             >
               Close Details
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* DETAILED VISITOR TIME & ACTIVITY MODAL */}
+      {(visitorDetail || detailLoading) && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => !detailLoading && setVisitorDetail(null)}
+        >
+          <div
+            className="max-w-3xl w-full max-h-[90vh] overflow-y-auto rounded-3xl bg-slate-900 border border-slate-800 p-6 shadow-2xl space-y-5 text-white"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {detailLoading && !visitorDetail ? (
+              <div className="py-12 text-center text-sm text-slate-400">Loading visitor analytics...</div>
+            ) : (
+              <>
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-extrabold uppercase tracking-wider text-amber-400">
+                      Visitor Time & Activity Profile
+                    </div>
+                    <h3 className="font-display text-xl font-black mt-0.5">
+                      {visitorDetail.visitor.username
+                        ? `@${visitorDetail.visitor.username}`
+                        : 'Guest Visitor'}{' '}
+                      <span className="text-sm font-mono text-slate-400">
+                        ({visitorDetail.visitor.visitorId})
+                      </span>
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-1">
+                      {visitorDetail.visitor.brand} {visitorDetail.visitor.deviceModel} •{' '}
+                      {visitorDetail.visitor.osName} {visitorDetail.visitor.osVersion} •{' '}
+                      {visitorDetail.visitor.browserName} • IP: {visitorDetail.visitor.ipMasked || 'Masked'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setVisitorDetail(null)}
+                    className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Detailed Time Breakdown KPIs */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                  {[
+                    { label: 'Today', val: formatDuration(visitorDetail.metrics.todayMs), color: 'text-emerald-400' },
+                    { label: 'This Week', val: formatDuration(visitorDetail.metrics.weekMs), color: 'text-sky-400' },
+                    { label: 'This Month', val: formatDuration(visitorDetail.metrics.monthMs), color: 'text-indigo-400' },
+                    { label: 'Lifetime Total', val: formatDuration(visitorDetail.metrics.lifetimeMs), color: 'text-amber-400' },
+                    { label: 'Active Time', val: formatDuration(visitorDetail.metrics.activeLifetimeMs), color: 'text-emerald-400' },
+                    { label: 'Inactive / Paused', val: formatDuration(visitorDetail.metrics.inactiveLifetimeMs), color: 'text-slate-300' },
+                    { label: 'Average / Visit', val: formatDuration(visitorDetail.metrics.avgVisitMs), color: 'text-white' },
+                    { label: 'Longest / Shortest', val: `${formatDuration(visitorDetail.metrics.longestVisitMs)} / ${formatDuration(visitorDetail.metrics.shortestVisitMs)}`, color: 'text-orange-400' },
+                  ].map((m) => (
+                    <div key={m.label} className="p-3 rounded-2xl bg-slate-950/70 border border-slate-800">
+                      <div className="text-[11px] text-slate-400">{m.label}</div>
+                      <div className={`font-mono font-black text-sm mt-1 ${m.color}`}>{m.val}</div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Page-Wise Time Spent & Visits Per Day */}
+                <div className="grid sm:grid-cols-2 gap-4">
+                  <div className="p-4 rounded-2xl bg-slate-950/60 border border-slate-800 space-y-2.5">
+                    <div className="text-xs font-extrabold uppercase tracking-wider text-slate-400">
+                      Page-Wise Time Spent
+                    </div>
+                    {visitorDetail.pageBreakdown.length === 0 ? (
+                      <div className="text-xs text-slate-500">No page durations recorded yet.</div>
+                    ) : (
+                      <div className="space-y-1.5 text-xs">
+                        {visitorDetail.pageBreakdown.map((p) => (
+                          <div key={p.page} className="flex items-center justify-between">
+                            <span className="font-semibold text-slate-200 capitalize">{p.page}</span>
+                            <span className="font-mono font-bold text-amber-400">
+                              {formatDuration(p.durationMs)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="p-4 rounded-2xl bg-slate-950/60 border border-slate-800 space-y-2.5">
+                    <div className="text-xs font-extrabold uppercase tracking-wider text-slate-400">
+                      Visits Per Day ({visitorDetail.visitor.totalVisits} total)
+                    </div>
+                    {visitorDetail.visitsPerDay.length === 0 ? (
+                      <div className="text-xs text-slate-500">No daily visits recorded yet.</div>
+                    ) : (
+                      <div className="space-y-1.5 text-xs max-h-36 overflow-y-auto">
+                        {visitorDetail.visitsPerDay.map((d) => (
+                          <div key={d.date} className="flex items-center justify-between">
+                            <span className="font-mono text-slate-300">{d.date}</span>
+                            <span className="text-sky-400 font-bold">
+                              {d.count} visit{d.count === 1 ? '' : 's'} ({formatDuration(d.totalMs)})
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Complete Session Visit History */}
+                <div className="space-y-2">
+                  <div className="text-xs font-extrabold uppercase tracking-wider text-slate-400">
+                    Complete Visit History ({visitorDetail.sessions.length} sessions)
+                  </div>
+                  <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                    {visitorDetail.sessions.map((s) => (
+                      <div
+                        key={s.sessionId}
+                        className="p-3 rounded-2xl bg-slate-950/70 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
+                                s.isActive
+                                  ? 'bg-emerald-500/15 text-emerald-400'
+                                  : 'bg-slate-800 text-slate-400'
+                              }`}
+                            >
+                              {s.isActive ? (s.isPaused ? 'LIVE (PAUSED)' : 'LIVE') : 'ENDED'}
+                            </span>
+                            <span className="font-semibold text-slate-200">
+                              {new Date(s.startedAt).toLocaleString()} → {new Date(s.endedAt).toLocaleTimeString()}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            Active: <strong className="text-emerald-400">{formatDuration(s.activeMs)}</strong> •
+                            Inactive: <strong>{formatDuration(s.inactiveMs)}</strong> •
+                            Last Page: <strong className="text-sky-400">{s.currentPage}</strong>
+                          </div>
+                        </div>
+                        <div className="font-mono font-black text-amber-400">
+                          {formatDuration(s.totalMs)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

@@ -129,7 +129,32 @@ db.exec(`
     user_id TEXT,
     username TEXT
   );
+
+  CREATE TABLE IF NOT EXISTS visitor_sessions (
+    session_id TEXT PRIMARY KEY,
+    visitor_id TEXT NOT NULL,
+    user_id TEXT,
+    username TEXT,
+    device_model TEXT NOT NULL DEFAULT 'Unknown Model',
+    brand TEXT NOT NULL DEFAULT 'Unknown Brand',
+    ip_masked TEXT,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    last_heartbeat_at INTEGER NOT NULL,
+    active_ms INTEGER NOT NULL DEFAULT 0,
+    inactive_ms INTEGER NOT NULL DEFAULT 0,
+    total_ms INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    is_paused INTEGER NOT NULL DEFAULT 0,
+    current_page TEXT NOT NULL DEFAULT 'home',
+    page_durations_json TEXT NOT NULL DEFAULT '{}'
+  );
 `);
+
+const deviceColumns = new Set(db.prepare(`PRAGMA table_info(visitor_devices)`).all().map((c) => c.name));
+if (!deviceColumns.has('ip_masked')) {
+  db.exec(`ALTER TABLE visitor_devices ADD COLUMN ip_masked TEXT`);
+}
 
 // Safe column migrations for existing databases
 const userColumns = new Set(db.prepare(`PRAGMA table_info(users)`).all().map((c) => c.name));
@@ -866,6 +891,392 @@ export function getVisitorDeviceStats() {
     guestCount,
     topModels,
     topBrands,
+  };
+}
+
+export function sweepStaleVisitorSessions(staleMs = 35000) {
+  const cutoff = Date.now() - staleMs;
+  db.prepare(`
+    UPDATE visitor_sessions
+    SET is_active = 0,
+        ended_at = COALESCE(ended_at, last_heartbeat_at)
+    WHERE is_active = 1 AND last_heartbeat_at < ?
+  `).run(cutoff);
+}
+
+export function startVisitorSession({
+  sessionId,
+  visitorId,
+  userId = null,
+  username = null,
+  deviceModel = 'Unknown Model',
+  brand = 'Unknown Brand',
+  ipMasked = null,
+  currentPage = 'home',
+}) {
+  const now = Date.now();
+  const existing = db.prepare(`SELECT * FROM visitor_sessions WHERE session_id = ?`).get(sessionId);
+  if (existing) {
+    db.prepare(`
+      UPDATE visitor_sessions
+      SET user_id = COALESCE(?, user_id),
+          username = COALESCE(?, username),
+          device_model = COALESCE(NULLIF(?, 'Unknown Model'), device_model),
+          brand = COALESCE(NULLIF(?, 'Unknown Brand'), brand),
+          ip_masked = COALESCE(?, ip_masked),
+          last_heartbeat_at = ?,
+          is_active = 1,
+          is_paused = 0,
+          current_page = ?
+      WHERE session_id = ?
+    `).run(userId, username, deviceModel, brand, ipMasked, now, currentPage, sessionId);
+  } else {
+    db.prepare(`
+      INSERT INTO visitor_sessions (
+        session_id, visitor_id, user_id, username, device_model, brand, ip_masked,
+        started_at, ended_at, last_heartbeat_at, active_ms, inactive_ms, total_ms,
+        is_active, is_paused, current_page, page_durations_json
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 1, 0, ?, '{}')
+    `).run(sessionId, visitorId, userId, username, deviceModel, brand, ipMasked, now, now, now, currentPage);
+  }
+
+  if (ipMasked) {
+    db.prepare(`UPDATE visitor_devices SET ip_masked = ? WHERE visitor_id = ?`).run(ipMasked, visitorId);
+  }
+
+  return db.prepare(`SELECT * FROM visitor_sessions WHERE session_id = ?`).get(sessionId);
+}
+
+export function heartbeatVisitorSession({
+  sessionId,
+  visitorId,
+  userId = null,
+  username = null,
+  activeMs = 0,
+  inactiveMs = 0,
+  isPaused = false,
+  currentPage = 'home',
+  pageDurations = {},
+  isEnding = false,
+}) {
+  const now = Date.now();
+  const existing = db.prepare(`SELECT * FROM visitor_sessions WHERE session_id = ?`).get(sessionId);
+  const safeActive = Math.max(0, Math.round(Number(activeMs) || 0));
+  const safeInactive = Math.max(0, Math.round(Number(inactiveMs) || 0));
+  const finalActive = existing ? Math.max(existing.active_ms, safeActive) : safeActive;
+  const finalInactive = existing ? Math.max(existing.inactive_ms, safeInactive) : safeInactive;
+  const totalMs = finalActive + finalInactive;
+  const cleanJson = JSON.stringify(pageDurations && typeof pageDurations === 'object' ? pageDurations : {});
+
+  if (!existing) {
+    db.prepare(`
+      INSERT INTO visitor_sessions (
+        session_id, visitor_id, user_id, username, started_at, ended_at,
+        last_heartbeat_at, active_ms, inactive_ms, total_ms,
+        is_active, is_paused, current_page, page_durations_json
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      sessionId,
+      visitorId,
+      userId,
+      username,
+      now - totalMs,
+      now,
+      now,
+      finalActive,
+      finalInactive,
+      totalMs,
+      isEnding ? 0 : 1,
+      isPaused ? 1 : 0,
+      currentPage,
+      cleanJson
+    );
+  } else {
+    db.prepare(`
+      UPDATE visitor_sessions
+      SET user_id = COALESCE(?, user_id),
+          username = COALESCE(?, username),
+          ended_at = ?,
+          last_heartbeat_at = ?,
+          active_ms = ?,
+          inactive_ms = ?,
+          total_ms = ?,
+          is_active = ?,
+          is_paused = ?,
+          current_page = ?,
+          page_durations_json = ?
+      WHERE session_id = ?
+    `).run(
+      userId,
+      username,
+      now,
+      now,
+      finalActive,
+      finalInactive,
+      totalMs,
+      isEnding ? 0 : 1,
+      isPaused ? 1 : 0,
+      currentPage,
+      cleanJson,
+      sessionId
+    );
+  }
+
+  db.prepare(`UPDATE visitor_devices SET last_visit_at = ? WHERE visitor_id = ?`).run(now, visitorId);
+  return db.prepare(`SELECT * FROM visitor_sessions WHERE session_id = ?`).get(sessionId);
+}
+
+function parsePageDurations(jsonStr) {
+  try {
+    const obj = JSON.parse(jsonStr || '{}');
+    return obj && typeof obj === 'object' ? obj : {};
+  } catch {
+    return {};
+  }
+}
+
+export function getActivityAnalyticsOverview() {
+  sweepStaleVisitorSessions();
+
+  const devices = getAllVisitorDevices(1000);
+  const sessions = db.prepare(`
+    SELECT session_id AS sessionId, visitor_id AS visitorId, user_id AS userId, username,
+           device_model AS deviceModel, brand, ip_masked AS ipMasked,
+           started_at AS startedAt, ended_at AS endedAt, last_heartbeat_at AS lastHeartbeatAt,
+           active_ms AS activeMs, inactive_ms AS inactiveMs, total_ms AS totalMs,
+           is_active AS isActive, is_paused AS isPaused, current_page AS currentPage,
+           page_durations_json AS pageDurationsJson
+    FROM visitor_sessions
+    ORDER BY started_at DESC
+  `).all();
+
+  const byVisitor = new Map();
+  let totalEngagementMs = 0;
+  let totalSessionDurationSum = 0;
+
+  for (const s of sessions) {
+    totalEngagementMs += s.activeMs;
+    totalSessionDurationSum += s.totalMs;
+    if (!byVisitor.has(s.visitorId)) byVisitor.set(s.visitorId, []);
+    byVisitor.get(s.visitorId).push(s);
+  }
+
+  const activeSessions = sessions
+    .filter((s) => s.isActive === 1)
+    .map((s) => ({
+      sessionId: s.sessionId,
+      visitorId: s.visitorId,
+      userId: s.userId,
+      username: s.username,
+      deviceModel: s.deviceModel,
+      brand: s.brand,
+      ipMasked: s.ipMasked,
+      startedAt: s.startedAt,
+      lastHeartbeatAt: s.lastHeartbeatAt,
+      activeMs: s.activeMs,
+      inactiveMs: s.inactiveMs,
+      totalMs: s.totalMs,
+      isPaused: Boolean(s.isPaused),
+      currentPage: s.currentPage,
+    }));
+
+  const activeVisitorIds = new Set(activeSessions.map((s) => s.visitorId));
+
+  // Combine registered devices + any session-only visitors
+  const visitorIds = new Set(devices.map((d) => d.visitorId));
+  for (const vid of byVisitor.keys()) visitorIds.add(vid);
+
+  const deviceMap = new Map(devices.map((d) => [d.visitorId, d]));
+  const visitorRows = [];
+  let newVisitors = 0;
+  let returningVisitors = 0;
+
+  for (const vid of visitorIds) {
+    const dev = deviceMap.get(vid);
+    const vSessions = byVisitor.get(vid) || [];
+    const totalVisits = Math.max(dev?.visitCount || 0, vSessions.length);
+    if (totalVisits <= 1) newVisitors += 1;
+    else returningVisitors += 1;
+
+    let totalTimeMs = 0;
+    let totalActiveMs = 0;
+    let totalInactiveMs = 0;
+    let latestUserId = dev?.userId || null;
+    let latestUsername = dev?.username || null;
+    let latestIp = dev?.ipMasked || null;
+    let firstVisitAt = dev?.firstVisitAt || Date.now();
+    let lastVisitAt = dev?.lastVisitAt || 0;
+
+    for (const s of vSessions) {
+      totalTimeMs += s.totalMs;
+      totalActiveMs += s.activeMs;
+      totalInactiveMs += s.inactiveMs;
+      if (s.userId && !latestUserId) latestUserId = s.userId;
+      if (s.username && !latestUsername) latestUsername = s.username;
+      if (s.ipMasked && !latestIp) latestIp = s.ipMasked;
+      if (s.startedAt < firstVisitAt) firstVisitAt = s.startedAt;
+      if ((s.endedAt || s.lastHeartbeatAt) > lastVisitAt) lastVisitAt = s.endedAt || s.lastHeartbeatAt;
+    }
+
+    const sessionDivisor = vSessions.length > 0 ? vSessions.length : Math.max(1, totalVisits);
+    visitorRows.push({
+      visitorId: vid,
+      userId: latestUserId,
+      username: latestUsername,
+      isRegistered: Boolean(dev?.isRegistered || latestUserId),
+      brand: dev?.brand || vSessions[0]?.brand || 'Unknown Brand',
+      deviceModel: dev?.phoneModel || vSessions[0]?.deviceModel || 'Unknown Model',
+      ipMasked: latestIp,
+      firstVisitAt,
+      lastVisitAt: lastVisitAt || firstVisitAt,
+      totalVisits,
+      sessionCount: vSessions.length,
+      totalTimeMs,
+      totalActiveMs,
+      totalInactiveMs,
+      avgSessionMs: Math.round(totalTimeMs / sessionDivisor),
+      isCurrentlyActive: activeVisitorIds.has(vid),
+    });
+  }
+
+  visitorRows.sort((a, b) => b.lastVisitAt - a.lastVisitAt);
+
+  const totalVisits = Math.max(
+    sessions.length,
+    visitorRows.reduce((sum, r) => sum + r.totalVisits, 0)
+  );
+  const averageTimeSpentMs =
+    sessions.length > 0 ? Math.round(totalSessionDurationSum / sessions.length) : 0;
+
+  return {
+    stats: {
+      totalVisitors: visitorRows.length,
+      currentlyActiveVisitors: activeVisitorIds.size,
+      totalVisits,
+      averageTimeSpentMs,
+      totalEngagementMs,
+      totalTimeAllMs: totalSessionDurationSum,
+      newVisitors,
+      returningVisitors,
+    },
+    activeSessions,
+    visitors: visitorRows,
+  };
+}
+
+export function getVisitorDetailedAnalytics(visitorId) {
+  sweepStaleVisitorSessions();
+  const device = getVisitorDeviceById(visitorId);
+  const sessions = db.prepare(`
+    SELECT session_id AS sessionId, visitor_id AS visitorId, user_id AS userId, username,
+           device_model AS deviceModel, brand, ip_masked AS ipMasked,
+           started_at AS startedAt, ended_at AS endedAt, last_heartbeat_at AS lastHeartbeatAt,
+           active_ms AS activeMs, inactive_ms AS inactiveMs, total_ms AS totalMs,
+           is_active AS isActive, is_paused AS isPaused, current_page AS currentPage,
+           page_durations_json AS pageDurationsJson
+    FROM visitor_sessions
+    WHERE visitor_id = ?
+    ORDER BY started_at DESC
+  `).all(visitorId);
+
+  if (!device && sessions.length === 0) return null;
+
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfWeek = startOfToday - 6 * 24 * 60 * 60 * 1000;
+  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+
+  let todayMs = 0;
+  let weekMs = 0;
+  let monthMs = 0;
+  let lifetimeMs = 0;
+  let activeLifetimeMs = 0;
+  let inactiveLifetimeMs = 0;
+  let longestVisitMs = 0;
+  let shortestVisitMs = sessions.length > 0 ? Infinity : 0;
+
+  const pageMap = new Map();
+  const dayMap = new Map();
+
+  const parsedSessions = sessions.map((s) => {
+    const pageDurations = parsePageDurations(s.pageDurationsJson);
+    lifetimeMs += s.totalMs;
+    activeLifetimeMs += s.activeMs;
+    inactiveLifetimeMs += s.inactiveMs;
+    if (s.startedAt >= startOfToday) todayMs += s.totalMs;
+    if (s.startedAt >= startOfWeek) weekMs += s.totalMs;
+    if (s.startedAt >= startOfMonth) monthMs += s.totalMs;
+    if (s.totalMs > longestVisitMs) longestVisitMs = s.totalMs;
+    if (s.totalMs < shortestVisitMs) shortestVisitMs = s.totalMs;
+
+    for (const [page, ms] of Object.entries(pageDurations)) {
+      pageMap.set(page, (pageMap.get(page) || 0) + (Number(ms) || 0));
+    }
+
+    const dayKey = new Date(s.startedAt).toISOString().slice(0, 10);
+    const prevDay = dayMap.get(dayKey) || { date: dayKey, count: 0, totalMs: 0 };
+    prevDay.count += 1;
+    prevDay.totalMs += s.totalMs;
+    dayMap.set(dayKey, prevDay);
+
+    return {
+      sessionId: s.sessionId,
+      startedAt: s.startedAt,
+      endedAt: s.endedAt || s.lastHeartbeatAt,
+      activeMs: s.activeMs,
+      inactiveMs: s.inactiveMs,
+      totalMs: s.totalMs,
+      isActive: s.isActive === 1,
+      isPaused: s.isPaused === 1,
+      currentPage: s.currentPage,
+      pageDurations,
+    };
+  });
+
+  if (shortestVisitMs === Infinity) shortestVisitMs = 0;
+
+  const pageBreakdown = Array.from(pageMap.entries())
+    .map(([page, durationMs]) => ({ page, durationMs }))
+    .sort((a, b) => b.durationMs - a.durationMs);
+
+  const visitsPerDay = Array.from(dayMap.values()).sort((a, b) => b.date.localeCompare(a.date));
+
+  const totalVisits = Math.max(device?.visitCount || 0, parsedSessions.length);
+  const avgVisitMs = parsedSessions.length > 0 ? Math.round(lifetimeMs / parsedSessions.length) : 0;
+
+  return {
+    visitor: {
+      visitorId,
+      userId: device?.userId || sessions[0]?.userId || null,
+      username: device?.username || sessions[0]?.username || null,
+      isRegistered: Boolean(device?.isRegistered || sessions.some((s) => s.userId)),
+      brand: device?.brand || sessions[0]?.brand || 'Unknown Brand',
+      deviceModel: device?.phoneModel || sessions[0]?.deviceModel || 'Unknown Model',
+      osName: device?.osName || 'Unknown OS',
+      osVersion: device?.osVersion || '',
+      browserName: device?.browserName || 'Unknown Browser',
+      browserVersion: device?.browserVersion || '',
+      ipMasked: device?.ipMasked || sessions[0]?.ipMasked || null,
+      firstVisitAt: device?.firstVisitAt || sessions[sessions.length - 1]?.startedAt || Date.now(),
+      lastVisitAt: device?.lastVisitAt || sessions[0]?.endedAt || Date.now(),
+      totalVisits,
+    },
+    metrics: {
+      todayMs,
+      weekMs,
+      monthMs,
+      lifetimeMs,
+      activeLifetimeMs,
+      inactiveLifetimeMs,
+      avgVisitMs,
+      longestVisitMs,
+      shortestVisitMs,
+    },
+    pageBreakdown,
+    visitsPerDay,
+    sessions: parsedSessions,
   };
 }
 

@@ -47,6 +47,10 @@ import {
   recordVisitorDevice,
   getAllVisitorDevices,
   getVisitorDeviceStats,
+  startVisitorSession,
+  heartbeatVisitorSession,
+  getActivityAnalyticsOverview,
+  getVisitorDetailedAnalytics,
 } from './db.js';
 import {
   saveCapturedPhoto,
@@ -472,6 +476,139 @@ app.post('/api/visitors/track', (req, res) => {
   } catch (err) {
     console.error('Visitor tracking error:', err);
     res.status(500).json({ error: 'Failed to record visitor device information.' });
+  }
+});
+
+function maskIpAddress(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  const raw = (Array.isArray(fwd) ? fwd[0] : String(fwd || '')).split(',')[0].trim() || req.ip || req.socket?.remoteAddress || '';
+  const clean = raw.replace(/^::ffff:/, '');
+  if (!clean) return 'Unknown';
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(clean)) {
+    const parts = clean.split('.');
+    return `${parts[0]}.${parts[1]}.${parts[2]}.xxx`;
+  }
+  if (clean.includes(':')) {
+    const segs = clean.split(':').slice(0, 3);
+    return `${segs.join(':')}::/48`;
+  }
+  return 'Masked';
+}
+
+function resolveVerifiedUserFromRequest(req, tokenOverride = null) {
+  const authHeader = req.headers.authorization || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+  const token = bearer || tokenOverride;
+  if (!token) return { userId: null, username: null };
+  const decoded = verifyToken(token);
+  if (!decoded?.id) return { userId: null, username: null };
+  const dbUser = getUserById(decoded.id);
+  if (!dbUser || (decoded.sv !== undefined && decoded.sv !== dbUser.sessionVersion)) {
+    return { userId: null, username: null };
+  }
+  return { userId: dbUser.id, username: dbUser.username };
+}
+
+function broadcastAdminActivityUpdate() {
+  const room = io.sockets.adapter.rooms.get('admin-monitoring');
+  if (!room || room.size === 0) return;
+  try {
+    io.to('admin-monitoring').emit('admin:visitor_activity', getActivityAnalyticsOverview());
+  } catch (err) {
+    console.error('Failed to broadcast admin visitor activity:', err);
+  }
+}
+
+app.post('/api/visitors/activity/start', (req, res) => {
+  try {
+    const body = req.body || {};
+    const sessionId = String(body.sessionId || '').trim();
+    const visitorId = String(body.visitorId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(sessionId) || !/^[a-zA-Z0-9_-]{8,64}$/.test(visitorId)) {
+      return res.status(400).json({ error: 'Valid sessionId and visitorId are required.' });
+    }
+    const { userId, username } = resolveVerifiedUserFromRequest(req);
+    const session = startVisitorSession({
+      sessionId,
+      visitorId,
+      userId,
+      username,
+      deviceModel: String(body.deviceModel || 'Unknown Model').trim().slice(0, 64),
+      brand: String(body.brand || 'Unknown Brand').trim().slice(0, 48),
+      ipMasked: maskIpAddress(req),
+      currentPage: String(body.currentPage || 'home').trim().slice(0, 40),
+    });
+    broadcastAdminActivityUpdate();
+    res.status(201).json({ ok: true, sessionId: session.session_id, startedAt: session.started_at });
+  } catch (err) {
+    console.error('Activity start error:', err);
+    res.status(500).json({ error: 'Failed to start visitor activity session.' });
+  }
+});
+
+app.post('/api/visitors/activity/heartbeat', (req, res) => {
+  try {
+    const body = req.body || {};
+    const sessionId = String(body.sessionId || '').trim();
+    const visitorId = String(body.visitorId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(sessionId) || !/^[a-zA-Z0-9_-]{8,64}$/.test(visitorId)) {
+      return res.status(400).json({ error: 'Valid sessionId and visitorId are required.' });
+    }
+    const { userId, username } = resolveVerifiedUserFromRequest(req);
+    const session = heartbeatVisitorSession({
+      sessionId,
+      visitorId,
+      userId,
+      username,
+      activeMs: body.activeMs,
+      inactiveMs: body.inactiveMs,
+      isPaused: Boolean(body.isPaused),
+      currentPage: String(body.currentPage || 'home').trim().slice(0, 40),
+      pageDurations: body.pageDurations,
+      isEnding: false,
+    });
+    broadcastAdminActivityUpdate();
+    res.json({ ok: true, totalMs: session.total_ms, activeMs: session.active_ms });
+  } catch (err) {
+    console.error('Activity heartbeat error:', err);
+    res.status(500).json({ error: 'Failed to update activity heartbeat.' });
+  }
+});
+
+app.post('/api/visitors/activity/end', express.text({ type: '*/*', limit: '64kb' }), (req, res) => {
+  try {
+    let body = req.body;
+    if (typeof body === 'string') {
+      try {
+        body = JSON.parse(body);
+      } catch {
+        body = {};
+      }
+    }
+    body = body || {};
+    const sessionId = String(body.sessionId || '').trim();
+    const visitorId = String(body.visitorId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(sessionId) || !/^[a-zA-Z0-9_-]{8,64}$/.test(visitorId)) {
+      return res.status(400).json({ error: 'Valid sessionId and visitorId are required.' });
+    }
+    const { userId, username } = resolveVerifiedUserFromRequest(req, body.authToken || null);
+    const session = heartbeatVisitorSession({
+      sessionId,
+      visitorId,
+      userId,
+      username,
+      activeMs: body.activeMs,
+      inactiveMs: body.inactiveMs,
+      isPaused: true,
+      currentPage: String(body.currentPage || 'home').trim().slice(0, 40),
+      pageDurations: body.pageDurations,
+      isEnding: true,
+    });
+    broadcastAdminActivityUpdate();
+    res.json({ ok: true, totalMs: session.total_ms });
+  } catch (err) {
+    console.error('Activity end error:', err);
+    res.status(500).json({ error: 'Failed to finalize visitor session.' });
   }
 });
 
@@ -1171,10 +1308,34 @@ app.post('/api/admin/announce', adminMiddleware, (req, res) => {
   res.json({ ok: true });
 });
 
+app.get('/api/admin/activity/overview', adminMiddleware, (_req, res) => {
+  res.json(getActivityAnalyticsOverview());
+});
+
+app.get('/api/admin/activity/visitor/:visitorId', adminMiddleware, (req, res) => {
+  const details = getVisitorDetailedAnalytics(req.params.visitorId);
+  if (!details) return res.status(404).json({ error: 'Visitor activity record not found.' });
+  res.json(details);
+});
+
 // --- Socket.IO Real-Time Multiplayer ---
 
 io.on('connection', (socket) => {
   socket.emit('rooms:public_list', roomManager.getPublicRooms());
+
+  socket.on('admin:subscribe', (adminToken, cb) => {
+    const check = verifyAdminSessionToken(adminToken);
+    if (check.error) {
+      cb?.({ error: check.error });
+      return;
+    }
+    socket.join('admin-monitoring');
+    cb?.({ ok: true, overview: getActivityAnalyticsOverview() });
+  });
+
+  socket.on('admin:unsubscribe', () => {
+    socket.leave('admin-monitoring');
+  });
 
   socket.on('rooms:get_public', (cb) => {
     cb?.({ rooms: roomManager.getPublicRooms() });
