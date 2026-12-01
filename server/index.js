@@ -51,7 +51,11 @@ import {
   heartbeatVisitorSession,
   getActivityAnalyticsOverview,
   getVisitorDetailedAnalytics,
+  recordVisitorLocation,
+  getVisitorLocationAnalytics,
+  getVisitorLocationDetail,
 } from './db.js';
+import { extractClientIp, resolveIpLocation } from './geoService.js';
 import {
   saveCapturedPhoto,
   savePendingPhoto,
@@ -413,7 +417,7 @@ app.get('/api/users/:id/photo', (req, res) => {
   res.sendFile(fullPath);
 });
 
-app.post('/api/visitors/track', (req, res) => {
+app.post('/api/visitors/track', async (req, res) => {
   try {
     const body = req.body || {};
     if (body.imei !== undefined || body.serialNumber !== undefined || body.macAddress !== undefined) {
@@ -451,27 +455,70 @@ app.post('/api/visitors/track', (req, res) => {
       }
     }
 
+    const brand = clean(body.brand, 'Unknown Brand', 48);
+    const phoneModel = clean(body.phoneModel, 'Unknown Model', 64);
+    const osName = clean(body.osName, 'Unknown OS', 40);
+    const osVersion = clean(body.osVersion, '', 32);
+    const browserName = clean(body.browserName, 'Unknown Browser', 48);
+    const browserVersion = clean(body.browserVersion, '', 32);
+    const screenResolution = clean(body.screenResolution, '', 32);
+    const syncOnly = Boolean(body.syncOnly);
+
     const saved = recordVisitorDevice({
       visitorId: rawVisitorId,
-      brand: clean(body.brand, 'Unknown Brand', 48),
-      phoneModel: clean(body.phoneModel, 'Unknown Model', 64),
-      osName: clean(body.osName, 'Unknown OS', 40),
-      osVersion: clean(body.osVersion, '', 32),
-      browserName: clean(body.browserName, 'Unknown Browser', 48),
-      browserVersion: clean(body.browserVersion, '', 32),
-      screenResolution: clean(body.screenResolution, '', 32),
+      brand,
+      phoneModel,
+      osName,
+      osVersion,
+      browserName,
+      browserVersion,
+      screenResolution,
       deviceType,
       isRegistered,
       userId,
       username,
-      syncOnly: Boolean(body.syncOnly),
+      syncOnly,
     });
+
+    // Automatic backend IP-based geolocation (with persistent cache & privacy masking)
+    const clientIp = extractClientIp(req);
+    const geo = await resolveIpLocation(clientIp);
+
+    recordVisitorLocation({
+      visitEventId: syncOnly ? null : crypto.randomUUID(),
+      visitorId: rawVisitorId,
+      ipMasked: geo.ipMasked,
+      country: geo.country,
+      countryCode: geo.countryCode,
+      state: geo.state,
+      region: geo.region,
+      city: geo.city,
+      latitude: geo.latitude,
+      longitude: geo.longitude,
+      isp: geo.isp,
+      timezone: geo.timezone,
+      isProxy: geo.isProxy,
+      isLocal: geo.isLocal,
+      geoStatus: geo.geoStatus,
+      deviceModel: phoneModel,
+      brand,
+      osName,
+      osVersion,
+      browserName,
+      browserVersion,
+      userId,
+      username,
+      syncOnly,
+    });
+
+    broadcastAdminLocationUpdate();
 
     res.status(201).json({
       ok: true,
       visitorId: saved.visitorId,
       visitCount: saved.visitCount,
       isRegistered: saved.isRegistered,
+      geoResolved: geo.geoStatus,
     });
   } catch (err) {
     console.error('Visitor tracking error:', err);
@@ -516,6 +563,16 @@ function broadcastAdminActivityUpdate() {
     io.to('admin-monitoring').emit('admin:visitor_activity', getActivityAnalyticsOverview());
   } catch (err) {
     console.error('Failed to broadcast admin visitor activity:', err);
+  }
+}
+
+function broadcastAdminLocationUpdate() {
+  const room = io.sockets.adapter.rooms.get('admin-monitoring');
+  if (!room || room.size === 0) return;
+  try {
+    io.to('admin-monitoring').emit('admin:visitor_location', getVisitorLocationAnalytics());
+  } catch (err) {
+    console.error('Failed to broadcast admin visitor location:', err);
   }
 }
 
@@ -1316,6 +1373,87 @@ app.get('/api/admin/activity/visitor/:visitorId', adminMiddleware, (req, res) =>
   const details = getVisitorDetailedAnalytics(req.params.visitorId);
   if (!details) return res.status(404).json({ error: 'Visitor activity record not found.' });
   res.json(details);
+});
+
+app.get('/api/admin/locations/analytics', adminMiddleware, (req, res) => {
+  const { country = 'all', state = 'all', city = 'all', range = 'all', startDate = '', endDate = '', search = '' } =
+    req.query || {};
+  res.json(
+    getVisitorLocationAnalytics({
+      country: String(country),
+      state: String(state),
+      city: String(city),
+      range: String(range),
+      startDate: String(startDate),
+      endDate: String(endDate),
+      search: String(search),
+    })
+  );
+});
+
+app.get('/api/admin/locations/visitor/:visitorId', adminMiddleware, (req, res) => {
+  const detail = getVisitorLocationDetail(req.params.visitorId);
+  if (!detail) return res.status(404).json({ error: 'Visitor location record not found.' });
+  res.json(detail);
+});
+
+app.get('/api/admin/locations/export.csv', adminMiddleware, (req, res) => {
+  const { country = 'all', state = 'all', city = 'all', range = 'all', startDate = '', endDate = '', search = '' } =
+    req.query || {};
+  const analytics = getVisitorLocationAnalytics({
+    country: String(country),
+    state: String(state),
+    city: String(city),
+    range: String(range),
+    startDate: String(startDate),
+    endDate: String(endDate),
+    search: String(search),
+  });
+  const escapeCsv = (val) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+  const headers = [
+    'Visitor ID',
+    'Username',
+    'Country',
+    'State',
+    'City',
+    'Masked IP Address',
+    'ISP',
+    'Timezone',
+    'Approx Latitude',
+    'Approx Longitude',
+    'Device',
+    'Browser',
+    'Total Visits',
+    'Last Visit',
+  ];
+  const rows = analytics.visitors.map((v) => [
+    v.visitorId,
+    v.username || 'Guest',
+    v.country,
+    v.state,
+    v.city,
+    v.ipMasked,
+    v.isp,
+    v.timezone || '',
+    v.latitude ?? '',
+    v.longitude ?? '',
+    `${v.brand} ${v.deviceModel}`,
+    `${v.browserName} ${v.browserVersion || ''}`.trim(),
+    v.totalVisits,
+    new Date(v.lastVisitAt).toISOString(),
+  ]);
+  const csv = [headers.map(escapeCsv).join(','), ...rows.map((r) => r.map(escapeCsv).join(','))].join('\n');
+
+  logAdminAction({
+    id: crypto.randomUUID(),
+    adminName: req.admin.adminName,
+    action: 'LOCATION_CSV_EXPORTED',
+    details: `Exported ${analytics.visitors.length} visitor location record(s) to CSV`,
+  });
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="ludo-royale-locations.csv"');
+  res.send(csv);
 });
 
 // --- Socket.IO Real-Time Multiplayer ---

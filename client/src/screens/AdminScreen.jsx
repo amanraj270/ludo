@@ -40,10 +40,13 @@ import {
   Tablet,
   Activity,
   Clock,
+  MapPin,
+  Compass,
 } from 'lucide-react';
 import { io } from 'socket.io-client';
 import { COLOR_META } from '@shared/ludoEngine';
 import AvatarBadge from '../components/AvatarBadge';
+import IndiaLocationMap from '../components/IndiaLocationMap';
 import { soundManager } from '../utils/soundManager';
 
 const PAGE_SIZE = 8;
@@ -97,6 +100,16 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
   const [activitySearch, setActivitySearch] = useState('');
   const [visitorDetail, setVisitorDetail] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [locationAnalytics, setLocationAnalytics] = useState(null);
+  const [locCountryFilter, setLocCountryFilter] = useState('all');
+  const [locStateFilter, setLocStateFilter] = useState('all');
+  const [locCityFilter, setLocCityFilter] = useState('all');
+  const [locRangeFilter, setLocRangeFilter] = useState('all'); // 'all' | 'today' | '7d' | '30d' | 'custom'
+  const [locStartDate, setLocStartDate] = useState('');
+  const [locEndDate, setLocEndDate] = useState('');
+  const [locSearch, setLocSearch] = useState('');
+  const [locationDetail, setLocationDetail] = useState(null);
+  const [locationDetailLoading, setLocationDetailLoading] = useState(false);
   const [nowTick, setNowTick] = useState(Date.now());
   const [loading, setLoading] = useState(false);
 
@@ -137,7 +150,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
       if (!tk) return;
       setLoading(true);
       try {
-        const [ov, rm, us, mt, al, pm, dv, act] = await Promise.all([
+        const [ov, rm, us, mt, al, pm, dv, act, loc] = await Promise.all([
           adminFetch('/api/admin/overview', tk),
           adminFetch('/api/admin/rooms', tk),
           adminFetch('/api/admin/users', tk),
@@ -146,6 +159,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
           adminFetch('/api/admin/password-management', tk),
           adminFetch('/api/admin/devices', tk),
           adminFetch('/api/admin/activity/overview', tk),
+          adminFetch('/api/admin/locations/analytics', tk),
         ]);
         setOverview(ov);
         setRooms(rm.rooms || []);
@@ -157,6 +171,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
         setDevices(dv.devices || []);
         setDeviceStats(dv.stats || null);
         setActivityOverview(act || null);
+        setLocationAnalytics(loc || null);
       } catch (err) {
         if (err.status === 401 || err.status === 403) {
           onSessionExpired?.(err.message || 'Admin session expired.');
@@ -176,7 +191,32 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
     }
   }, [adminToken, loadAll]);
 
-  // Real-time Socket.IO subscription for live visitor activity monitoring
+  const loadFilteredLocations = useCallback(async () => {
+    if (!adminToken) return;
+    try {
+      const qs = new URLSearchParams({
+        country: locCountryFilter,
+        state: locStateFilter,
+        city: locCityFilter,
+        range: locRangeFilter,
+        startDate: locStartDate,
+        endDate: locEndDate,
+        search: locSearch,
+      }).toString();
+      const loc = await adminFetch(`/api/admin/locations/analytics?${qs}`, adminToken);
+      setLocationAnalytics(loc);
+    } catch {
+      // ignore transient filter fetch errors
+    }
+  }, [adminToken, locCountryFilter, locStateFilter, locCityFilter, locRangeFilter, locStartDate, locEndDate, locSearch]);
+
+  useEffect(() => {
+    if (adminToken) {
+      loadFilteredLocations();
+    }
+  }, [adminToken, loadFilteredLocations]);
+
+  // Real-time Socket.IO subscription for live visitor activity & location monitoring
   useEffect(() => {
     if (!adminToken) return;
     const socket = io({
@@ -191,11 +231,14 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
     socket.on('admin:visitor_activity', (nextOverview) => {
       if (nextOverview) setActivityOverview(nextOverview);
     });
+    socket.on('admin:visitor_location', () => {
+      loadFilteredLocations();
+    });
     return () => {
       socket.emit('admin:unsubscribe');
       socket.disconnect();
     };
-  }, [adminToken]);
+  }, [adminToken, loadFilteredLocations]);
 
   // 1-second UI ticker for live elapsed time on active visitor cards
   useEffect(() => {
@@ -214,6 +257,19 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
       showToast('error', err.message || 'Could not load visitor activity history');
     } finally {
       setDetailLoading(false);
+    }
+  };
+
+  const handleOpenLocationDetail = async (visitorId) => {
+    soundManager.playClick();
+    setLocationDetailLoading(true);
+    try {
+      const data = await adminFetch(`/api/admin/locations/visitor/${encodeURIComponent(visitorId)}`, adminToken);
+      setLocationDetail(data);
+    } catch (err) {
+      showToast('error', err.message || 'Could not load visitor location details');
+    } finally {
+      setLocationDetailLoading(false);
     }
   };
 
@@ -489,6 +545,38 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
     }
   };
 
+  const handleExportLocationsCsv = async () => {
+    soundManager.playClick();
+    try {
+      const qs = new URLSearchParams({
+        country: locCountryFilter,
+        state: locStateFilter,
+        city: locCityFilter,
+        range: locRangeFilter,
+        startDate: locStartDate,
+        endDate: locEndDate,
+        search: locSearch,
+      }).toString();
+      const res = await fetch(`/api/admin/locations/export.csv?${qs}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (!res.ok) throw new Error('Failed to export location analytics');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `ludo-royale-locations-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('success', 'Exported visitor location analytics to CSV.');
+      loadAll();
+    } catch (err) {
+      showToast('error', err.message);
+    }
+  };
+
   // Filtered & paginated users
   const filteredUsers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -641,6 +729,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
           { id: 'passwords', label: `Password Management (${pwUsers.length})` },
           { id: 'devices', label: `Device Monitoring (${devices.length})` },
           { id: 'activity', label: `Visitor Activity (${activityOverview?.stats?.currentlyActiveVisitors ?? 0} Live)` },
+          { id: 'locations', label: `Visitor Locations (${locationAnalytics?.stats?.totalVisitors ?? 0})` },
           { id: 'rooms', label: `Live Rooms (${rooms.length})` },
           { id: 'matches', label: `Match Logs (${matches.length})` },
           { id: 'audit', label: `Registration & Audit Logs (${auditLogs.length})` },
@@ -1463,6 +1552,401 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
         </div>
       )}
 
+      {/* TAB: VISITOR LOCATION ANALYTICS & INTERACTIVE INDIA MAP */}
+      {tab === 'locations' && locationAnalytics && (
+        <div className="space-y-6">
+          {/* Privacy Notice */}
+          <div className="rounded-2xl bg-sky-500/10 border border-sky-500/30 p-3.5 text-xs text-sky-200 flex items-start gap-2.5">
+            <ShieldCheck className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+            <div>
+              <strong>IP-Based Approximate Geolocation Only:</strong> Visitor locations are resolved securely on the backend from IP addresses without requesting GPS permissions. Locations indicate approximate network/city regions rather than exact physical addresses, and IPs are stored in masked form.
+            </div>
+          </div>
+
+          {/* 7 Geographic Overview KPI Cards */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+            {[
+              { label: 'Total Visitors', val: locationAnalytics.stats.totalVisitors, color: 'text-white' },
+              { label: 'Total Countries', val: locationAnalytics.stats.totalCountries, color: 'text-sky-400' },
+              { label: 'Total States', val: locationAnalytics.stats.totalStates, color: 'text-amber-400' },
+              { label: 'Total Cities', val: locationAnalytics.stats.totalCities, color: 'text-cyan-400' },
+              {
+                label: 'Top State',
+                val: locationAnalytics.stats.mostVisitedState?.state || '—',
+                sub: locationAnalytics.stats.mostVisitedState ? `${locationAnalytics.stats.mostVisitedState.count} visitors` : 'No data',
+                color: 'text-orange-400',
+              },
+              {
+                label: 'Top City',
+                val: locationAnalytics.stats.mostVisitedCity?.city || '—',
+                sub: locationAnalytics.stats.mostVisitedCity ? `${locationAnalytics.stats.mostVisitedCity.count} visitors` : 'No data',
+                color: 'text-purple-400',
+              },
+              {
+                label: 'Currently Active',
+                val: locationAnalytics.stats.currentlyActiveVisitors,
+                color: 'text-emerald-400',
+                pulse: true,
+              },
+            ].map((card) => (
+              <div
+                key={card.label}
+                className="rounded-2xl bg-slate-900 border border-slate-800 p-4"
+              >
+                <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-slate-400">
+                  <span>{card.label}</span>
+                  {card.pulse && <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />}
+                </div>
+                <div className={`font-display text-lg sm:text-xl font-black mt-1 truncate ${card.color}`}>
+                  {card.val}
+                </div>
+                {card.sub && <div className="text-[10px] text-slate-400 mt-0.5 truncate">{card.sub}</div>}
+              </div>
+            ))}
+          </div>
+
+          {/* Filters Bar */}
+          <div className="rounded-3xl bg-slate-900 border border-slate-800 p-4 sm:p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5 flex-1">
+                <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 min-w-[200px] flex-1">
+                  <Search className="w-4 h-4 text-slate-400 shrink-0" />
+                  <input
+                    type="text"
+                    value={locSearch}
+                    onChange={(e) => setLocSearch(e.target.value)}
+                    placeholder="Search Visitor ID, Country, State, City, IP, ISP..."
+                    className="flex-1 bg-transparent text-xs text-white focus:outline-none"
+                  />
+                </div>
+
+                <select
+                  value={locCountryFilter}
+                  onChange={(e) => {
+                    setLocCountryFilter(e.target.value);
+                    setLocStateFilter('all');
+                    setLocCityFilter('all');
+                  }}
+                  className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-semibold text-white"
+                >
+                  <option value="all">All Countries</option>
+                  {locationAnalytics.filterOptions.countries.map((c) => (
+                    <option key={c} value={c}>{c}</option>
+                  ))}
+                </select>
+
+                <select
+                  value={locStateFilter}
+                  onChange={(e) => {
+                    setLocStateFilter(e.target.value);
+                    setLocCityFilter('all');
+                  }}
+                  className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-semibold text-white"
+                >
+                  <option value="all">All States</option>
+                  {locationAnalytics.filterOptions.states.map((s) => (
+                    <option key={s} value={s}>{s}</option>
+                  ))}
+                </select>
+
+                <select
+                  value={locCityFilter}
+                  onChange={(e) => setLocCityFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-semibold text-white"
+                >
+                  <option value="all">All Cities</option>
+                  {locationAnalytics.filterOptions.cities.map((c) => (
+                    <option key={c} value={c}>{c}</option>
+                  ))}
+                </select>
+
+                <select
+                  value={locRangeFilter}
+                  onChange={(e) => setLocRangeFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-semibold text-white"
+                >
+                  <option value="all">All Dates</option>
+                  <option value="today">Today</option>
+                  <option value="7d">Last 7 Days</option>
+                  <option value="30d">Last 30 Days</option>
+                  <option value="custom">Custom Range</option>
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {(locCountryFilter !== 'all' || locStateFilter !== 'all' || locCityFilter !== 'all' || locRangeFilter !== 'all' || locSearch) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocCountryFilter('all');
+                      setLocStateFilter('all');
+                      setLocCityFilter('all');
+                      setLocRangeFilter('all');
+                      setLocStartDate('');
+                      setLocEndDate('');
+                      setLocSearch('');
+                    }}
+                    className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold cursor-pointer"
+                  >
+                    Reset
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleExportLocationsCsv}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 text-xs font-bold cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" /> Export CSV
+                </button>
+              </div>
+            </div>
+
+            {locRangeFilter === 'custom' && (
+              <div className="flex flex-wrap items-center gap-3 pt-1 text-xs">
+                <label className="flex items-center gap-2 text-slate-400">
+                  From:
+                  <input
+                    type="date"
+                    value={locStartDate}
+                    onChange={(e) => setLocStartDate(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-white"
+                  />
+                </label>
+                <label className="flex items-center gap-2 text-slate-400">
+                  To:
+                  <input
+                    type="date"
+                    value={locEndDate}
+                    onChange={(e) => setLocEndDate(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-white"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
+          {/* Interactive India Map + State-Wise & City-Wise Breakdown */}
+          <div className="grid lg:grid-cols-12 gap-5">
+            <div className="lg:col-span-6">
+              <IndiaLocationMap
+                indiaStateStats={locationAnalytics.indiaStateStats}
+                selectedState={locStateFilter}
+                onSelectState={(st) => {
+                  soundManager.playClick();
+                  if (st === 'all') {
+                    setLocStateFilter('all');
+                  } else {
+                    setLocCountryFilter('India');
+                    setLocStateFilter(st);
+                  }
+                  setLocCityFilter('all');
+                }}
+              />
+            </div>
+
+            <div className="lg:col-span-6 space-y-5">
+              {/* State-Wise Analytics */}
+              <div className="rounded-3xl bg-slate-900 border border-slate-800 p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-display font-black text-base text-white">
+                    State-Wise Visitor Statistics
+                  </h3>
+                  <span className="text-[11px] text-slate-400">
+                    {locationAnalytics.stateStats.length} state{locationAnalytics.stateStats.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+                {locationAnalytics.stateStats.length === 0 ? (
+                  <div className="py-6 text-center text-xs text-slate-400">
+                    No state-level geographic visitors recorded yet for the active filter.
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                    {locationAnalytics.stateStats.map((st) => {
+                      const topVal = locationAnalytics.stateStats[0]?.visitorCount || 1;
+                      const pct = Math.max(6, Math.round((st.visitorCount / topVal) * 100));
+                      const activeRow = locStateFilter === st.state;
+                      return (
+                        <button
+                          key={`${st.country}-${st.state}`}
+                          type="button"
+                          onClick={() => {
+                            soundManager.playClick();
+                            setLocCountryFilter(st.country);
+                            setLocStateFilter(activeRow ? 'all' : st.state);
+                            setLocCityFilter('all');
+                          }}
+                          className={`w-full text-left p-2.5 rounded-2xl border transition cursor-pointer ${
+                            activeRow
+                              ? 'bg-amber-500/15 border-amber-500/50'
+                              : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between text-xs mb-1">
+                            <span className="font-bold text-white">
+                              {st.state} <span className="text-[10px] text-slate-400">({st.country})</span>
+                            </span>
+                            <span className="font-mono font-bold text-amber-400">
+                              {st.visitorCount} visitor{st.visitorCount === 1 ? '' : 's'} • {st.visitCount} visits
+                            </span>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                            <div
+                              className="h-full rounded-full bg-gradient-to-r from-amber-400 to-orange-500"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* City-Wise Visitor Distribution */}
+              <div className="rounded-3xl bg-slate-900 border border-slate-800 p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-display font-black text-base text-white">
+                    City-Wise Visitor Distribution
+                  </h3>
+                  <span className="text-[11px] text-slate-400">
+                    {locationAnalytics.cityStats.length} cit{locationAnalytics.cityStats.length === 1 ? 'y' : 'ies'}
+                  </span>
+                </div>
+                {locationAnalytics.cityStats.length === 0 ? (
+                  <div className="py-6 text-center text-xs text-slate-400">
+                    No city-level records for current selection.
+                  </div>
+                ) : (
+                  <div className="grid sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto pr-1">
+                    {locationAnalytics.cityStats.map((ct) => (
+                      <button
+                        key={`${ct.country}-${ct.state}-${ct.city}`}
+                        type="button"
+                        onClick={() => {
+                          soundManager.playClick();
+                          setLocCityFilter(locCityFilter === ct.city ? 'all' : ct.city);
+                        }}
+                        className={`p-2.5 rounded-2xl border text-left transition cursor-pointer ${
+                          locCityFilter === ct.city
+                            ? 'bg-cyan-500/15 border-cyan-500/50'
+                            : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="font-bold text-xs text-white truncate">{ct.city}</div>
+                        <div className="text-[10px] text-slate-400 truncate">{ct.state}, {ct.country}</div>
+                        <div className="text-[11px] font-mono font-bold text-cyan-400 mt-1">
+                          {ct.visitorCount} visitor{ct.visitorCount === 1 ? '' : 's'}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Country Breakdown */}
+              {locationAnalytics.countryStats.length > 0 && (
+                <div className="rounded-3xl bg-slate-900 border border-slate-800 p-4 flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-bold text-slate-400 mr-1">Countries:</span>
+                  {locationAnalytics.countryStats.map((c) => (
+                    <button
+                      key={c.country}
+                      type="button"
+                      onClick={() => {
+                        setLocCountryFilter(locCountryFilter === c.country ? 'all' : c.country);
+                        setLocStateFilter('all');
+                        setLocCityFilter('all');
+                      }}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-bold border cursor-pointer transition ${
+                        locCountryFilter === c.country
+                          ? 'bg-sky-500/20 border-sky-400 text-sky-300'
+                          : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-600'
+                      }`}
+                    >
+                      {c.country} ({c.visitorCount})
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Visitor Location Table */}
+          <div className="rounded-3xl bg-slate-900 border border-slate-800 p-5 sm:p-6 shadow-md space-y-4">
+            <div>
+              <h2 className="font-display text-lg font-black text-white">
+                Visitor Location Directory
+              </h2>
+              <p className="text-xs text-slate-400">
+                Click any visitor row to view ISP, approximate coordinates, device details, and location visit history.
+              </p>
+            </div>
+
+            {locationAnalytics.visitors.length === 0 ? (
+              <div className="py-10 text-center text-sm text-slate-400">
+                No visitor location records match your selected filters.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-[11px] uppercase text-slate-400">
+                      <th className="py-3 pr-4">Visitor ID</th>
+                      <th className="py-3 px-3">Country</th>
+                      <th className="py-3 px-3">State</th>
+                      <th className="py-3 px-3">City</th>
+                      <th className="py-3 px-3">IP Address</th>
+                      <th className="py-3 pl-3 text-right">Visit Time</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {locationAnalytics.visitors.map((v) => (
+                      <tr
+                        key={v.visitorId}
+                        onClick={() => handleOpenLocationDetail(v.visitorId)}
+                        className="hover:bg-slate-800/50 cursor-pointer transition"
+                        title="Click for detailed visitor geolocation & device report"
+                      >
+                        <td className="py-3.5 pr-4">
+                          <div className="flex items-center gap-2">
+                            {v.isCurrentlyActive && (
+                              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                            )}
+                            <span className="font-mono font-bold text-amber-400">{v.visitorId}</span>
+                          </div>
+                          <div className="text-[10px] text-slate-400 mt-0.5">
+                            {v.username ? `@${v.username}` : 'Guest'} • {v.filteredVisits} visit{v.filteredVisits === 1 ? '' : 's'}
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-3 font-semibold text-white">
+                          {v.country}
+                        </td>
+                        <td className="py-3.5 px-3 font-bold text-sky-400">
+                          {v.state}
+                        </td>
+                        <td className="py-3.5 px-3 text-slate-200">
+                          {v.city}
+                        </td>
+                        <td className="py-3.5 px-3 font-mono text-slate-300">
+                          {v.ipMasked}
+                          {v.isProxy && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9px] font-bold">
+                              VPN/Proxy
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3.5 pl-3 text-right text-slate-400 whitespace-nowrap">
+                          {new Date(v.lastVisitAt).toLocaleString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* TAB 2: LIVE ROOMS */}
       {tab === 'rooms' && (
         <div className="space-y-4">
@@ -2269,6 +2753,153 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
                         </div>
                         <div className="font-mono font-black text-amber-400">
                           {formatDuration(s.totalMs)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* VISITOR LOCATION DETAIL MODAL */}
+      {(locationDetail || locationDetailLoading) && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => !locationDetailLoading && setLocationDetail(null)}
+        >
+          <div
+            className="max-w-2xl w-full max-h-[90vh] overflow-y-auto rounded-3xl bg-slate-900 border border-slate-800 p-6 shadow-2xl space-y-5 text-white"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {locationDetailLoading && !locationDetail ? (
+              <div className="py-12 text-center text-sm text-slate-400">Loading visitor location profile...</div>
+            ) : (
+              <>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="w-11 h-11 rounded-2xl bg-amber-500/15 text-amber-400 flex items-center justify-center shrink-0">
+                      <Compass className="w-6 h-6" />
+                    </div>
+                    <div>
+                      <div className="text-xs font-extrabold uppercase tracking-wider text-amber-400">
+                        Approximate IP Geolocation Profile
+                      </div>
+                      <h3 className="font-display text-lg font-black mt-0.5">
+                        {locationDetail.visitor.city}, {locationDetail.visitor.state}, {locationDetail.visitor.country}
+                      </h3>
+                      <div className="text-xs font-mono text-slate-400">{locationDetail.visitor.visitorId}</div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setLocationDetail(null)}
+                    className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs bg-slate-950/70 p-4 rounded-2xl border border-slate-800">
+                  <div>
+                    <div className="text-slate-400">Username</div>
+                    <div className="font-bold text-emerald-400 mt-0.5">
+                      {locationDetail.visitor.username ? `@${locationDetail.visitor.username}` : 'Guest Visitor'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">Country</div>
+                    <div className="font-bold text-white mt-0.5">{locationDetail.visitor.country}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">State / Region</div>
+                    <div className="font-bold text-sky-400 mt-0.5">{locationDetail.visitor.state}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">City</div>
+                    <div className="font-bold text-white mt-0.5">{locationDetail.visitor.city}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">IP Address (Masked)</div>
+                    <div className="font-mono font-bold text-amber-300 mt-0.5">
+                      {locationDetail.visitor.ipMasked}
+                      {locationDetail.visitor.isProxy ? ' (VPN/Proxy)' : ''}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">ISP</div>
+                    <div className="font-bold text-slate-200 mt-0.5">{locationDetail.visitor.isp || 'Unknown'}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">Approx. Coordinates</div>
+                    <div className="font-mono font-bold text-cyan-400 mt-0.5">
+                      {locationDetail.visitor.latitude !== null && locationDetail.visitor.longitude !== null
+                        ? `${Number(locationDetail.visitor.latitude).toFixed(4)}, ${Number(locationDetail.visitor.longitude).toFixed(4)}`
+                        : 'Unavailable'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">Timezone</div>
+                    <div className="font-semibold text-slate-200 mt-0.5">{locationDetail.visitor.timezone || '—'}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">Device Model</div>
+                    <div className="font-bold text-white mt-0.5">
+                      {locationDetail.visitor.brand} {locationDetail.visitor.deviceModel}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">Browser</div>
+                    <div className="font-bold text-slate-200 mt-0.5">
+                      {locationDetail.visitor.browserName} {locationDetail.visitor.browserVersion || ''}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">Operating System</div>
+                    <div className="font-bold text-slate-200 mt-0.5">
+                      {locationDetail.visitor.osName} {locationDetail.visitor.osVersion || ''}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">Total Visits</div>
+                    <div className="font-black text-emerald-400 mt-0.5">{locationDetail.visitor.totalVisits}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">First Visit</div>
+                    <div className="font-semibold text-slate-200 mt-0.5">
+                      {new Date(locationDetail.visitor.firstVisitAt).toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <div className="text-slate-400">Last Visit</div>
+                    <div className="font-semibold text-slate-200 mt-0.5">
+                      {new Date(locationDetail.visitor.lastVisitAt).toLocaleString()}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="text-xs font-extrabold uppercase tracking-wider text-slate-400">
+                    Location Visit History ({locationDetail.visitHistory.length})
+                  </div>
+                  <div className="space-y-2 max-h-52 overflow-y-auto pr-1">
+                    {locationDetail.visitHistory.map((h) => (
+                      <div
+                        key={h.id}
+                        className="p-3 rounded-2xl bg-slate-950/70 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div>
+                          <div className="font-bold text-white">
+                            {h.city}, {h.state}, {h.country}
+                          </div>
+                          <div className="text-[11px] text-slate-400 font-mono">
+                            IP: {h.ipMasked} • ISP: {h.isp}
+                          </div>
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          {new Date(h.visitedAt).toLocaleString()}
                         </div>
                       </div>
                     ))}

@@ -149,6 +149,76 @@ db.exec(`
     current_page TEXT NOT NULL DEFAULT 'home',
     page_durations_json TEXT NOT NULL DEFAULT '{}'
   );
+
+  CREATE TABLE IF NOT EXISTS ip_geo_cache (
+    ip_hash TEXT PRIMARY KEY,
+    country TEXT NOT NULL DEFAULT 'Unknown',
+    country_code TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'Unknown',
+    region TEXT NOT NULL DEFAULT '',
+    city TEXT NOT NULL DEFAULT 'Unknown',
+    latitude REAL,
+    longitude REAL,
+    isp TEXT NOT NULL DEFAULT 'Unknown',
+    timezone TEXT NOT NULL DEFAULT '',
+    is_proxy INTEGER NOT NULL DEFAULT 0,
+    is_local INTEGER NOT NULL DEFAULT 0,
+    provider TEXT NOT NULL DEFAULT '',
+    geo_status TEXT NOT NULL DEFAULT 'resolved',
+    cached_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS visitor_locations (
+    visitor_id TEXT PRIMARY KEY,
+    ip_masked TEXT NOT NULL DEFAULT 'Unknown',
+    country TEXT NOT NULL DEFAULT 'Unknown',
+    country_code TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'Unknown',
+    region TEXT NOT NULL DEFAULT '',
+    city TEXT NOT NULL DEFAULT 'Unknown',
+    latitude REAL,
+    longitude REAL,
+    isp TEXT NOT NULL DEFAULT 'Unknown',
+    timezone TEXT NOT NULL DEFAULT '',
+    is_proxy INTEGER NOT NULL DEFAULT 0,
+    is_local INTEGER NOT NULL DEFAULT 0,
+    geo_status TEXT NOT NULL DEFAULT 'resolved',
+    device_model TEXT NOT NULL DEFAULT 'Unknown Model',
+    brand TEXT NOT NULL DEFAULT 'Unknown Brand',
+    os_name TEXT NOT NULL DEFAULT 'Unknown OS',
+    os_version TEXT NOT NULL DEFAULT '',
+    browser_name TEXT NOT NULL DEFAULT 'Unknown Browser',
+    browser_version TEXT NOT NULL DEFAULT '',
+    user_id TEXT,
+    username TEXT,
+    first_visit_at INTEGER NOT NULL,
+    last_visit_at INTEGER NOT NULL,
+    total_visits INTEGER NOT NULL DEFAULT 1
+  );
+
+  CREATE TABLE IF NOT EXISTS visitor_location_visits (
+    id TEXT PRIMARY KEY,
+    visitor_id TEXT NOT NULL,
+    ip_masked TEXT NOT NULL DEFAULT 'Unknown',
+    country TEXT NOT NULL DEFAULT 'Unknown',
+    country_code TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'Unknown',
+    region TEXT NOT NULL DEFAULT '',
+    city TEXT NOT NULL DEFAULT 'Unknown',
+    latitude REAL,
+    longitude REAL,
+    isp TEXT NOT NULL DEFAULT 'Unknown',
+    timezone TEXT NOT NULL DEFAULT '',
+    is_proxy INTEGER NOT NULL DEFAULT 0,
+    is_local INTEGER NOT NULL DEFAULT 0,
+    geo_status TEXT NOT NULL DEFAULT 'resolved',
+    user_id TEXT,
+    username TEXT,
+    visited_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_vis_loc_visits_vid ON visitor_location_visits (visitor_id, visited_at);
+  CREATE INDEX IF NOT EXISTS idx_vis_loc_visits_time ON visitor_location_visits (visited_at);
 `);
 
 const deviceColumns = new Set(db.prepare(`PRAGMA table_info(visitor_devices)`).all().map((c) => c.name));
@@ -1350,6 +1420,529 @@ export function getAdminOverviewStats() {
     onlineMatches: matchAgg?.onlineMatches || 0,
     totalUserCaptures: userAgg?.totalUserCaptures || 0,
     totalUserSixes: userAgg?.totalUserSixes || 0,
+  };
+}
+
+export function getCachedGeoByIpHash(ipHash, ttlMs = 24 * 60 * 60 * 1000) {
+  const row = db.prepare(`SELECT * FROM ip_geo_cache WHERE ip_hash = ?`).get(ipHash);
+  if (!row) return null;
+  if (Date.now() - row.cached_at > ttlMs) return null;
+  return {
+    country: row.country,
+    countryCode: row.country_code,
+    state: row.state,
+    region: row.region,
+    city: row.city,
+    latitude: row.latitude,
+    longitude: row.longitude,
+    isp: row.isp,
+    timezone: row.timezone,
+    isProxy: Boolean(row.is_proxy),
+    isLocal: Boolean(row.is_local),
+    provider: row.provider,
+    geoStatus: row.geo_status,
+    cachedAt: row.cached_at,
+  };
+}
+
+export function saveCachedGeoByIpHash(ipHash, geo) {
+  const now = Date.now();
+  db.prepare(`
+    INSERT INTO ip_geo_cache (
+      ip_hash, country, country_code, state, region, city,
+      latitude, longitude, isp, timezone, is_proxy, is_local, provider, geo_status, cached_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(ip_hash) DO UPDATE SET
+      country = excluded.country,
+      country_code = excluded.country_code,
+      state = excluded.state,
+      region = excluded.region,
+      city = excluded.city,
+      latitude = excluded.latitude,
+      longitude = excluded.longitude,
+      isp = excluded.isp,
+      timezone = excluded.timezone,
+      is_proxy = excluded.is_proxy,
+      is_local = excluded.is_local,
+      provider = excluded.provider,
+      geo_status = excluded.geo_status,
+      cached_at = excluded.cached_at
+  `).run(
+    ipHash,
+    geo.country || 'Unknown',
+    geo.countryCode || '',
+    geo.state || 'Unknown',
+    geo.region || '',
+    geo.city || 'Unknown',
+    geo.latitude ?? null,
+    geo.longitude ?? null,
+    geo.isp || 'Unknown',
+    geo.timezone || '',
+    geo.isProxy ? 1 : 0,
+    geo.isLocal ? 1 : 0,
+    geo.provider || '',
+    geo.geoStatus || 'resolved',
+    now
+  );
+}
+
+export function recordVisitorLocation({
+  visitEventId,
+  visitorId,
+  ipMasked = 'Unknown',
+  country = 'Unknown',
+  countryCode = '',
+  state = 'Unknown',
+  region = '',
+  city = 'Unknown',
+  latitude = null,
+  longitude = null,
+  isp = 'Unknown',
+  timezone = '',
+  isProxy = false,
+  isLocal = false,
+  geoStatus = 'resolved',
+  deviceModel = 'Unknown Model',
+  brand = 'Unknown Brand',
+  osName = 'Unknown OS',
+  osVersion = '',
+  browserName = 'Unknown Browser',
+  browserVersion = '',
+  userId = null,
+  username = null,
+  syncOnly = false,
+}) {
+  const now = Date.now();
+  const existing = db.prepare(`SELECT * FROM visitor_locations WHERE visitor_id = ?`).get(visitorId);
+
+  if (existing) {
+    // Only overwrite a valid resolved location with another resolved location (or keep prior valid location if lookup temporarily failed)
+    const keepExistingLocation = geoStatus === 'unavailable' && existing.geo_status !== 'unavailable';
+    db.prepare(`
+      UPDATE visitor_locations
+      SET ip_masked = ?,
+          country = ?,
+          country_code = ?,
+          state = ?,
+          region = ?,
+          city = ?,
+          latitude = ?,
+          longitude = ?,
+          isp = ?,
+          timezone = ?,
+          is_proxy = ?,
+          is_local = ?,
+          geo_status = ?,
+          device_model = COALESCE(NULLIF(?, 'Unknown Model'), device_model),
+          brand = COALESCE(NULLIF(?, 'Unknown Brand'), brand),
+          os_name = COALESCE(NULLIF(?, 'Unknown OS'), os_name),
+          os_version = COALESCE(NULLIF(?, ''), os_version),
+          browser_name = COALESCE(NULLIF(?, 'Unknown Browser'), browser_name),
+          browser_version = COALESCE(NULLIF(?, ''), browser_version),
+          user_id = COALESCE(?, user_id),
+          username = COALESCE(?, username),
+          last_visit_at = ?,
+          total_visits = total_visits + ?
+      WHERE visitor_id = ?
+    `).run(
+      ipMasked || existing.ip_masked,
+      keepExistingLocation ? existing.country : country,
+      keepExistingLocation ? existing.country_code : countryCode,
+      keepExistingLocation ? existing.state : state,
+      keepExistingLocation ? existing.region : region,
+      keepExistingLocation ? existing.city : city,
+      keepExistingLocation ? existing.latitude : latitude,
+      keepExistingLocation ? existing.longitude : longitude,
+      keepExistingLocation ? existing.isp : isp,
+      keepExistingLocation ? existing.timezone : timezone,
+      keepExistingLocation ? existing.is_proxy : isProxy ? 1 : 0,
+      keepExistingLocation ? existing.is_local : isLocal ? 1 : 0,
+      keepExistingLocation ? existing.geo_status : geoStatus,
+      deviceModel,
+      brand,
+      osName,
+      osVersion,
+      browserName,
+      browserVersion,
+      userId,
+      username,
+      now,
+      syncOnly ? 0 : 1,
+      visitorId
+    );
+  } else {
+    db.prepare(`
+      INSERT INTO visitor_locations (
+        visitor_id, ip_masked, country, country_code, state, region, city,
+        latitude, longitude, isp, timezone, is_proxy, is_local, geo_status,
+        device_model, brand, os_name, os_version, browser_name, browser_version,
+        user_id, username, first_visit_at, last_visit_at, total_visits
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+    `).run(
+      visitorId,
+      ipMasked,
+      country,
+      countryCode,
+      state,
+      region,
+      city,
+      latitude,
+      longitude,
+      isp,
+      timezone,
+      isProxy ? 1 : 0,
+      isLocal ? 1 : 0,
+      geoStatus,
+      deviceModel,
+      brand,
+      osName,
+      osVersion,
+      browserName,
+      browserVersion,
+      userId,
+      username,
+      now,
+      now
+    );
+  }
+
+  if (!syncOnly && visitEventId) {
+    db.prepare(`
+      INSERT INTO visitor_location_visits (
+        id, visitor_id, ip_masked, country, country_code, state, region, city,
+        latitude, longitude, isp, timezone, is_proxy, is_local, geo_status,
+        user_id, username, visited_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      visitEventId,
+      visitorId,
+      ipMasked,
+      country,
+      countryCode,
+      state,
+      region,
+      city,
+      latitude,
+      longitude,
+      isp,
+      timezone,
+      isProxy ? 1 : 0,
+      isLocal ? 1 : 0,
+      geoStatus,
+      userId,
+      username,
+      now
+    );
+  } else if (userId || username) {
+    db.prepare(`
+      UPDATE visitor_location_visits
+      SET user_id = COALESCE(user_id, ?),
+          username = COALESCE(username, ?)
+      WHERE visitor_id = ?
+    `).run(userId, username, visitorId);
+  }
+
+  return db.prepare(`SELECT * FROM visitor_locations WHERE visitor_id = ?`).get(visitorId);
+}
+
+function getRangeBounds(range, startDate, endDate) {
+  const now = new Date();
+  let minTs = 0;
+  let maxTs = Number.MAX_SAFE_INTEGER;
+  if (range === 'today') {
+    minTs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  } else if (range === '7d') {
+    minTs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  } else if (range === '30d') {
+    minTs = Date.now() - 30 * 24 * 60 * 60 * 1000;
+  } else if (range === 'custom') {
+    if (startDate) {
+      const parsedStart = new Date(`${startDate}T00:00:00`).getTime();
+      if (!Number.isNaN(parsedStart)) minTs = parsedStart;
+    }
+    if (endDate) {
+      const parsedEnd = new Date(`${endDate}T23:59:59.999`).getTime();
+      if (!Number.isNaN(parsedEnd)) maxTs = parsedEnd;
+    }
+  }
+  return { minTs, maxTs };
+}
+
+export function getVisitorLocationAnalytics({
+  country = 'all',
+  state = 'all',
+  city = 'all',
+  range = 'all',
+  startDate = '',
+  endDate = '',
+  search = '',
+} = {}) {
+  sweepStaleVisitorSessions();
+  const activeRows = db.prepare(`SELECT DISTINCT visitor_id AS visitorId FROM visitor_sessions WHERE is_active = 1`).all();
+  const activeSet = new Set(activeRows.map((r) => r.visitorId));
+
+  const allProfiles = db.prepare(`
+    SELECT visitor_id AS visitorId,
+           ip_masked AS ipMasked,
+           country,
+           country_code AS countryCode,
+           state,
+           region,
+           city,
+           latitude,
+           longitude,
+           isp,
+           timezone,
+           is_proxy AS isProxy,
+           is_local AS isLocal,
+           geo_status AS geoStatus,
+           device_model AS deviceModel,
+           brand,
+           os_name AS osName,
+           os_version AS osVersion,
+           browser_name AS browserName,
+           browser_version AS browserVersion,
+           user_id AS userId,
+           username,
+           first_visit_at AS firstVisitAt,
+           last_visit_at AS lastVisitAt,
+           total_visits AS totalVisits
+    FROM visitor_locations
+    ORDER BY last_visit_at DESC
+  `).all();
+
+  const { minTs, maxTs } = getRangeBounds(range, startDate, endDate);
+  const hasDateFilter = range && range !== 'all';
+
+  let visitCountByVisitor = null;
+  if (hasDateFilter) {
+    const visitRows = db.prepare(`
+      SELECT visitor_id AS visitorId, COUNT(*) AS cnt, MAX(visited_at) AS latestAt
+      FROM visitor_location_visits
+      WHERE visited_at >= ? AND visited_at <= ?
+      GROUP BY visitor_id
+    `).all(minTs, maxTs);
+    visitCountByVisitor = new Map(visitRows.map((r) => [r.visitorId, { cnt: r.cnt, latestAt: r.latestAt }]));
+  }
+
+  // Distinct dropdown options from all profiles (unfiltered except date if active)
+  const dateScopedProfiles = hasDateFilter
+    ? allProfiles.filter((p) => visitCountByVisitor.has(p.visitorId) || (p.lastVisitAt >= minTs && p.lastVisitAt <= maxTs))
+    : allProfiles;
+
+  const countriesSet = new Set();
+  const statesSet = new Set();
+  const citiesSet = new Set();
+  for (const p of dateScopedProfiles) {
+    if (p.country && p.country !== 'Unknown') countriesSet.add(p.country);
+    if (p.state && p.state !== 'Unknown') statesSet.add(p.state);
+    if (p.city && p.city !== 'Unknown') citiesSet.add(p.city);
+  }
+
+  const q = String(search || '').trim().toLowerCase();
+  const filtered = dateScopedProfiles
+    .map((p) => {
+      const rangeInfo = visitCountByVisitor?.get(p.visitorId);
+      return {
+        ...p,
+        isProxy: Boolean(p.isProxy),
+        isLocal: Boolean(p.isLocal),
+        isCurrentlyActive: activeSet.has(p.visitorId),
+        filteredVisits: hasDateFilter ? (rangeInfo?.cnt || 1) : p.totalVisits,
+      };
+    })
+    .filter((p) => {
+      if (country && country !== 'all' && p.country !== country) return false;
+      if (state && state !== 'all' && p.state !== state) return false;
+      if (city && city !== 'all' && p.city !== city) return false;
+      if (q) {
+        const hay = `${p.visitorId} ${p.username || ''} ${p.country} ${p.state} ${p.city} ${p.ipMasked} ${p.isp}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+  const countryAgg = new Map();
+  const stateAgg = new Map();
+  const indiaStateAgg = new Map();
+  const cityAgg = new Map();
+  let activeMatchingCount = 0;
+
+  for (const p of filtered) {
+    if (p.isCurrentlyActive) activeMatchingCount += 1;
+    const isMeaningfulLoc = p.country && p.country !== 'Unknown' && p.country !== 'Local Network';
+
+    if (p.country && p.country !== 'Unknown') {
+      const prevC = countryAgg.get(p.country) || {
+        country: p.country,
+        countryCode: p.countryCode,
+        visitorCount: 0,
+        visitCount: 0,
+      };
+      prevC.visitorCount += 1;
+      prevC.visitCount += p.filteredVisits;
+      countryAgg.set(p.country, prevC);
+    }
+
+    if (p.state && p.state !== 'Unknown' && isMeaningfulLoc) {
+      const stKey = `${p.country}|||${p.state}`;
+      const prevS = stateAgg.get(stKey) || {
+        country: p.country,
+        countryCode: p.countryCode,
+        state: p.state,
+        visitorCount: 0,
+        visitCount: 0,
+      };
+      prevS.visitorCount += 1;
+      prevS.visitCount += p.filteredVisits;
+      stateAgg.set(stKey, prevS);
+
+      if (p.countryCode === 'IN' || p.country === 'India') {
+        const prevIn = indiaStateAgg.get(p.state) || {
+          state: p.state,
+          visitorCount: 0,
+          visitCount: 0,
+        };
+        prevIn.visitorCount += 1;
+        prevIn.visitCount += p.filteredVisits;
+        indiaStateAgg.set(p.state, prevIn);
+      }
+    }
+
+    if (p.city && p.city !== 'Unknown' && isMeaningfulLoc) {
+      const ctKey = `${p.country}|||${p.state}|||${p.city}`;
+      const prevCt = cityAgg.get(ctKey) || {
+        country: p.country,
+        state: p.state,
+        city: p.city,
+        visitorCount: 0,
+        visitCount: 0,
+      };
+      prevCt.visitorCount += 1;
+      prevCt.visitCount += p.filteredVisits;
+      cityAgg.set(ctKey, prevCt);
+    }
+  }
+
+  // Also compute global India state map counts (for map shading even when inspecting/filtering states)
+  const allIndiaStateCounts = new Map();
+  for (const p of dateScopedProfiles) {
+    if (country && country !== 'all' && p.country !== country) continue;
+    if ((p.countryCode === 'IN' || p.country === 'India') && p.state && p.state !== 'Unknown') {
+      const prev = allIndiaStateCounts.get(p.state) || { state: p.state, visitorCount: 0, visitCount: 0 };
+      prev.visitorCount += 1;
+      prev.visitCount += hasDateFilter ? (visitCountByVisitor?.get(p.visitorId)?.cnt || 1) : p.totalVisits;
+      allIndiaStateCounts.set(p.state, prev);
+    }
+  }
+
+  const stateStats = Array.from(stateAgg.values()).sort((a, b) => b.visitorCount - a.visitorCount);
+  const indiaStateStats = Array.from(allIndiaStateCounts.values()).sort((a, b) => b.visitorCount - a.visitorCount);
+  const cityStats = Array.from(cityAgg.values()).sort((a, b) => b.visitorCount - a.visitorCount);
+  const countryStats = Array.from(countryAgg.values()).sort((a, b) => b.visitorCount - a.visitorCount);
+
+  return {
+    stats: {
+      totalVisitors: filtered.length,
+      totalCountries: new Set(filtered.filter((p) => p.country !== 'Unknown' && p.country !== 'Local Network').map((p) => p.country)).size,
+      totalStates: new Set(filtered.filter((p) => p.state !== 'Unknown' && p.state !== 'Localhost').map((p) => p.state)).size,
+      totalCities: new Set(filtered.filter((p) => p.city !== 'Unknown' && p.city !== 'Local Development').map((p) => p.city)).size,
+      mostVisitedState: stateStats[0] ? { state: stateStats[0].state, country: stateStats[0].country, count: stateStats[0].visitorCount } : null,
+      mostVisitedCity: cityStats[0] ? { city: cityStats[0].city, state: cityStats[0].state, count: cityStats[0].visitorCount } : null,
+      currentlyActiveVisitors: activeMatchingCount,
+    },
+    indiaStateStats,
+    stateStats,
+    cityStats,
+    countryStats,
+    visitors: filtered,
+    filterOptions: {
+      countries: Array.from(countriesSet).sort(),
+      states: Array.from(statesSet).sort(),
+      cities: Array.from(citiesSet).sort(),
+    },
+  };
+}
+
+export function getVisitorLocationDetail(visitorId) {
+  const profile = db.prepare(`
+    SELECT visitor_id AS visitorId,
+           ip_masked AS ipMasked,
+           country,
+           country_code AS countryCode,
+           state,
+           region,
+           city,
+           latitude,
+           longitude,
+           isp,
+           timezone,
+           is_proxy AS isProxy,
+           is_local AS isLocal,
+           geo_status AS geoStatus,
+           device_model AS deviceModel,
+           brand,
+           os_name AS osName,
+           os_version AS osVersion,
+           browser_name AS browserName,
+           browser_version AS browserVersion,
+           user_id AS userId,
+           username,
+           first_visit_at AS firstVisitAt,
+           last_visit_at AS lastVisitAt,
+           total_visits AS totalVisits
+    FROM visitor_locations
+    WHERE visitor_id = ?
+  `).get(visitorId);
+
+  if (!profile) return null;
+
+  const visits = db.prepare(`
+    SELECT id,
+           ip_masked AS ipMasked,
+           country,
+           country_code AS countryCode,
+           state,
+           region,
+           city,
+           latitude,
+           longitude,
+           isp,
+           timezone,
+           is_proxy AS isProxy,
+           is_local AS isLocal,
+           geo_status AS geoStatus,
+           visited_at AS visitedAt
+    FROM visitor_location_visits
+    WHERE visitor_id = ?
+    ORDER BY visited_at DESC
+    LIMIT 50
+  `).all(visitorId);
+
+  const dev = getVisitorDeviceById(visitorId);
+
+  return {
+    visitor: {
+      ...profile,
+      isProxy: Boolean(profile.isProxy),
+      isLocal: Boolean(profile.isLocal),
+      deviceModel: dev?.phoneModel || profile.deviceModel,
+      brand: dev?.brand || profile.brand,
+      osName: dev?.osName || profile.osName,
+      osVersion: dev?.osVersion || profile.osVersion,
+      browserName: dev?.browserName || profile.browserName,
+      browserVersion: dev?.browserVersion || profile.browserVersion,
+      userId: dev?.userId || profile.userId,
+      username: dev?.username || profile.username,
+    },
+    visitHistory: visits.map((v) => ({
+      ...v,
+      isProxy: Boolean(v.isProxy),
+      isLocal: Boolean(v.isLocal),
+    })),
   };
 }
 

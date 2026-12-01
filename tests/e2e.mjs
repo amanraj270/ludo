@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { io } from '../client/node_modules/socket.io-client/build/esm/index.js';
-import { clearLoginAttempts } from '../server/db.js';
+import { clearLoginAttempts, saveCachedGeoByIpHash } from '../server/db.js';
+import { hashIpAddress, normalizeIndianStateName } from '../server/geoService.js';
 
 const PORT = 3199;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -790,6 +791,122 @@ async function run() {
     assert.equal(visDetailJson.pageBreakdown[0].durationMs, 38000);
     assert.equal(visDetailJson.sessions.length, 1);
     assert.equal(visDetailJson.sessions[0].isActive, false);
+
+    // Geographic Visitor & State Tracking Analytics (India map, cache, filters, privacy masking)
+    assert.equal(normalizeIndianStateName('IN', 'Orissa'), 'Odisha');
+    assert.equal(normalizeIndianStateName('IN', 'NCT of Delhi'), 'Delhi');
+
+    const odishaIp = '103.55.100.10';
+    const mhIp = '49.36.88.20';
+    saveCachedGeoByIpHash(hashIpAddress(odishaIp), {
+      country: 'India',
+      countryCode: 'IN',
+      state: 'Orissa',
+      region: 'Odisha',
+      city: 'Bhubaneswar',
+      latitude: 20.2961,
+      longitude: 85.8245,
+      isp: 'Reliance Jio Infocomm',
+      timezone: 'Asia/Kolkata',
+      isProxy: false,
+      isLocal: false,
+      provider: 'ipwho.is',
+      geoStatus: 'resolved',
+    });
+    saveCachedGeoByIpHash(hashIpAddress(mhIp), {
+      country: 'India',
+      countryCode: 'IN',
+      state: 'Maharashtra',
+      region: 'Maharashtra',
+      city: 'Mumbai',
+      latitude: 19.076,
+      longitude: 72.8777,
+      isp: 'Bharti Airtel',
+      timezone: 'Asia/Kolkata',
+      isProxy: true,
+      isLocal: false,
+      provider: 'ip-api.com',
+      geoStatus: 'proxy',
+    });
+
+    const locPushPromise = new Promise((resolve) => {
+      adminMonitorSocket.once('admin:visitor_location', (payload) => resolve(payload));
+    });
+
+    const odVisId1 = `vis-${uniq}-od1`;
+    const odVisId2 = `vis-${uniq}-od2`;
+    const mhVisId = `vis-${uniq}-mh1`;
+
+    for (const [vid, fwdIp] of [
+      [odVisId1, odishaIp],
+      [odVisId2, odishaIp],
+      [mhVisId, mhIp],
+    ]) {
+      const geoTrackRes = await fetch(`${BASE}/api/visitors/track`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-forwarded-for': fwdIp,
+        },
+        body: JSON.stringify({
+          visitorId: vid,
+          brand: 'Realme',
+          phoneModel: 'RMX3700',
+          osName: 'Android',
+          browserName: 'Chrome',
+          deviceType: 'Mobile',
+        }),
+      });
+      assert.equal(geoTrackRes.status, 201);
+      const geoTrackJson = await geoTrackRes.json();
+      assert.ok(geoTrackJson.geoResolved === 'resolved' || geoTrackJson.geoResolved === 'proxy');
+    }
+
+    const locPushPayload = await locPushPromise;
+    assert.ok(locPushPayload.stats.totalVisitors >= 3);
+
+    // Non-admin blocked from Location Analytics
+    const nonAdminLoc = await fetch(`${BASE}/api/admin/locations/analytics`, {
+      headers: { Authorization: `Bearer ${freshUserAuth.token}` },
+    });
+    assert.equal(nonAdminLoc.status, 403);
+
+    // Filtered Admin Query for Odisha
+    const locOdishaRes = await fetch(
+      `${BASE}/api/admin/locations/analytics?country=India&state=Odisha&range=today`,
+      { headers: { Authorization: `Bearer ${newAuth.token}` } }
+    );
+    assert.equal(locOdishaRes.status, 200);
+    const locOdishaJson = await locOdishaRes.json();
+    assert.ok(locOdishaJson.visitors.some((v) => v.visitorId === odVisId1));
+    assert.ok(!locOdishaJson.visitors.some((v) => v.visitorId === mhVisId));
+    const odishaStat = locOdishaJson.indiaStateStats.find((s) => s.state === 'Odisha');
+    assert.ok(odishaStat && odishaStat.visitorCount >= 2);
+    assert.ok(locOdishaJson.visitors.every((v) => v.ipMasked.endsWith('.xxx')));
+    assert.ok(!JSON.stringify(locOdishaJson).includes(odishaIp));
+
+    // Detailed visitor location profile
+    const locDetailRes = await fetch(`${BASE}/api/admin/locations/visitor/${encodeURIComponent(mhVisId)}`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(locDetailRes.status, 200);
+    const locDetailJson = await locDetailRes.json();
+    assert.equal(locDetailJson.visitor.state, 'Maharashtra');
+    assert.equal(locDetailJson.visitor.city, 'Mumbai');
+    assert.equal(locDetailJson.visitor.isProxy, true);
+    assert.equal(locDetailJson.visitor.ipMasked, '49.36.88.xxx');
+    assert.ok(locDetailJson.visitHistory.length >= 1);
+
+    // Location CSV Export
+    const locCsvRes = await fetch(`${BASE}/api/admin/locations/export.csv?country=India`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(locCsvRes.status, 200);
+    const locCsvText = await locCsvRes.text();
+    assert.ok(locCsvText.includes('Bhubaneswar'));
+    assert.ok(locCsvText.includes('103.55.100.xxx'));
+    assert.ok(!locCsvText.includes(odishaIp));
+    console.log('✓ IP geolocation, Indian state normalization, India map analytics, privacy masking, and CSV export verified');
 
     adminMonitorSocket.disconnect();
     console.log('✓ Visitor duration tracking, active/inactive split, page breakdown, and Admin Socket.IO monitoring verified');
