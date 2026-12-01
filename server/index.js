@@ -35,6 +35,15 @@ import {
   getPendingUpload,
   consumePendingUpload,
   getExpiredPendingUploads,
+  recordPasswordHistory,
+  getPasswordUpdateHistory,
+  createUserResetToken,
+  getValidUserResetToken,
+  markUserResetTokenUsed,
+  updateUserPasswordAndRevoke,
+  setUserMustChangePassword,
+  revokeUserSessions,
+  getUsersPasswordOverview,
 } from './db.js';
 import {
   saveCapturedPhoto,
@@ -47,6 +56,7 @@ import {
 import {
   hashPassword,
   verifyPassword,
+  hashOpaqueToken,
   signToken,
   verifyToken,
   verifyAdminSessionToken,
@@ -221,7 +231,16 @@ app.post('/api/auth/register', (req, res) => {
       details: `${user.fullName} (@${user.username}) registered with live photo`,
     });
 
-    const token = signToken({ id: user.id, username: user.username, role: user.role });
+    recordPasswordHistory({
+      id: crypto.randomUUID(),
+      userId: user.id,
+      username: user.username,
+      action: 'INITIAL_SET',
+      actor: 'USER',
+      details: 'Account created with bcrypt-hashed password',
+    });
+
+    const token = signToken({ id: user.id, username: user.username, role: user.role, sv: user.sessionVersion });
     res.status(201).json({ token, user });
   } catch (err) {
     console.error('Register error:', err);
@@ -243,12 +262,104 @@ app.post('/api/auth/login', (req, res) => {
       return res.status(403).json({ error: 'Your account has been blocked by the administrator.' });
     }
     const user = getUserById(row.id);
-    const token = signToken({ id: user.id, username: user.username, role: user.role });
+    const token = signToken({ id: user.id, username: user.username, role: user.role, sv: user.sessionVersion });
     res.json({ token, user });
   } catch (err) {
     console.error('Login error:', err);
     res.status(500).json({ error: 'Login failed.' });
   }
+});
+
+app.get('/api/auth/reset-password/verify', (req, res) => {
+  const rawToken = String(req.query.token || '').trim();
+  if (!rawToken) return res.status(400).json({ valid: false, error: 'Reset token is required.' });
+  const record = getValidUserResetToken(hashOpaqueToken(rawToken));
+  if (!record) {
+    return res.status(400).json({ valid: false, error: 'Password reset link is invalid or has expired.' });
+  }
+  res.json({
+    valid: true,
+    username: record.username,
+    fullName: record.fullName,
+    expiresAt: record.expiresAt,
+  });
+});
+
+app.post('/api/auth/reset-password', (req, res) => {
+  const { token, newPassword, confirmPassword } = req.body || {};
+  if (!token || !newPassword) {
+    return res.status(400).json({ error: 'Reset token and new password are required.' });
+  }
+  if (String(newPassword).length < 6) {
+    return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+  }
+  if (confirmPassword !== undefined && String(newPassword) !== String(confirmPassword)) {
+    return res.status(400).json({ error: 'Passwords do not match.' });
+  }
+  const record = getValidUserResetToken(hashOpaqueToken(String(token).trim()));
+  if (!record) {
+    return res.status(400).json({ error: 'Password reset link is invalid or has expired.' });
+  }
+
+  const updated = updateUserPasswordAndRevoke({
+    userId: record.userId,
+    passwordHash: hashPassword(String(newPassword)),
+    mustChangePassword: false,
+  });
+  markUserResetTokenUsed(record.id);
+
+  recordPasswordHistory({
+    id: crypto.randomUUID(),
+    userId: record.userId,
+    username: record.username,
+    action: 'USER_RESET_VIA_LINK',
+    actor: 'USER',
+    details: 'User set a new password via time-limited reset link; active sessions revoked',
+  });
+
+  res.json({ ok: true, username: updated.username, message: 'Password updated! Please sign in with your new password.' });
+});
+
+app.post('/api/auth/change-password', authMiddleware, (req, res) => {
+  const { currentPassword, newPassword, confirmPassword } = req.body || {};
+  if (!currentPassword || !newPassword) {
+    return res.status(400).json({ error: 'Current password and new password are required.' });
+  }
+  if (String(newPassword).length < 6) {
+    return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+  }
+  if (confirmPassword !== undefined && String(newPassword) !== String(confirmPassword)) {
+    return res.status(400).json({ error: 'Passwords do not match.' });
+  }
+  const userRow = getUserById(req.user.id);
+  if (!userRow) return res.status(404).json({ error: 'User not found.' });
+  const rowWithPw = getUserWithPasswordByIdentifier(userRow.username);
+  if (!rowWithPw || !verifyPassword(String(currentPassword), rowWithPw.password_hash)) {
+    return res.status(401).json({ error: 'Current password is incorrect.' });
+  }
+
+  const updated = updateUserPasswordAndRevoke({
+    userId: userRow.id,
+    passwordHash: hashPassword(String(newPassword)),
+    mustChangePassword: false,
+  });
+
+  recordPasswordHistory({
+    id: crypto.randomUUID(),
+    userId: updated.id,
+    username: updated.username,
+    action: userRow.mustChangePassword ? 'FORCED_CHANGE_COMPLETED' : 'USER_PASSWORD_CHANGED',
+    actor: 'USER',
+    details: 'User updated password and rotated active session token',
+  });
+
+  const newToken = signToken({
+    id: updated.id,
+    username: updated.username,
+    role: updated.role,
+    sv: updated.sessionVersion,
+  });
+  res.json({ ok: true, token: newToken, user: updated });
 });
 
 app.get('/api/auth/me', authMiddleware, (req, res) => {
@@ -719,6 +830,151 @@ app.delete('/api/admin/users/:id', adminMiddleware, (req, res) => {
 
 app.get('/api/admin/audit-logs', adminMiddleware, (_req, res) => {
   res.json({ logs: getAdminAuditLogs(150) });
+});
+
+app.get('/api/admin/password-management', adminMiddleware, (_req, res) => {
+  res.json({
+    users: getUsersPasswordOverview(),
+    history: getPasswordUpdateHistory(150),
+  });
+});
+
+app.post('/api/admin/users/:id/reset-link', adminMiddleware, (req, res) => {
+  const target = getUserById(req.params.id);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+
+  const rawToken = crypto.randomBytes(24).toString('base64url');
+  const expiresAt = Date.now() + 30 * 60 * 1000; // 30 minutes
+  createUserResetToken({
+    id: crypto.randomUUID(),
+    userId: target.id,
+    tokenHash: hashOpaqueToken(rawToken),
+    expiresAt,
+    createdBy: req.admin.adminName,
+  });
+
+  if (req.body?.revokeSessions !== false) {
+    revokeUserSessions(target.id);
+  }
+
+  recordPasswordHistory({
+    id: crypto.randomUUID(),
+    userId: target.id,
+    username: target.username,
+    action: 'RESET_LINK_GENERATED',
+    actor: `ADMIN ${req.admin.adminName}`,
+    details: 'Generated 30-minute time-limited password reset link',
+  });
+
+  logAdminAction({
+    id: crypto.randomUUID(),
+    adminName: req.admin.adminName,
+    action: 'USER_RESET_LINK_GENERATED',
+    targetType: 'user',
+    targetId: target.id,
+    details: `Generated time-limited password reset link for @${target.username}`,
+  });
+
+  res.json({
+    ok: true,
+    resetPath: `/?resetToken=${rawToken}`,
+    expiresAt,
+  });
+});
+
+app.post('/api/admin/users/:id/reset-password', adminMiddleware, (req, res) => {
+  const target = getUserById(req.params.id);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+
+  const { newPassword, forceChangeNextLogin = true } = req.body || {};
+  if (!newPassword || String(newPassword).length < 6) {
+    return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+  }
+
+  const updated = updateUserPasswordAndRevoke({
+    userId: target.id,
+    passwordHash: hashPassword(String(newPassword)),
+    mustChangePassword: Boolean(forceChangeNextLogin),
+  });
+
+  recordPasswordHistory({
+    id: crypto.randomUUID(),
+    userId: updated.id,
+    username: updated.username,
+    action: 'ADMIN_DIRECT_RESET',
+    actor: `ADMIN ${req.admin.adminName}`,
+    details: forceChangeNextLogin
+      ? 'Admin reset user password, revoked active sessions, and flagged forced change at next login'
+      : 'Admin reset user password and revoked active sessions',
+  });
+
+  logAdminAction({
+    id: crypto.randomUUID(),
+    adminName: req.admin.adminName,
+    action: 'USER_PASSWORD_RESET',
+    targetType: 'user',
+    targetId: updated.id,
+    details: `Reset password & revoked sessions for @${updated.username}`,
+  });
+
+  res.json({ ok: true, user: updated });
+});
+
+app.post('/api/admin/users/:id/force-password-change', adminMiddleware, (req, res) => {
+  const target = getUserById(req.params.id);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+
+  const mustChange = req.body?.mustChange !== undefined ? Boolean(req.body.mustChange) : true;
+  const updated = setUserMustChangePassword(target.id, mustChange);
+
+  recordPasswordHistory({
+    id: crypto.randomUUID(),
+    userId: updated.id,
+    username: updated.username,
+    action: mustChange ? 'FORCE_CHANGE_FLAGGED' : 'FORCE_CHANGE_CLEARED',
+    actor: `ADMIN ${req.admin.adminName}`,
+    details: mustChange
+      ? 'Admin required password change at next login'
+      : 'Admin cleared forced password change requirement',
+  });
+
+  logAdminAction({
+    id: crypto.randomUUID(),
+    adminName: req.admin.adminName,
+    action: mustChange ? 'USER_FORCE_PW_CHANGE' : 'USER_CLEAR_FORCE_PW_CHANGE',
+    targetType: 'user',
+    targetId: updated.id,
+    details: `${mustChange ? 'Required' : 'Cleared'} password change at next login for @${updated.username}`,
+  });
+
+  res.json({ ok: true, user: updated });
+});
+
+app.post('/api/admin/users/:id/revoke-sessions', adminMiddleware, (req, res) => {
+  const target = getUserById(req.params.id);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+
+  const updated = revokeUserSessions(target.id);
+
+  recordPasswordHistory({
+    id: crypto.randomUUID(),
+    userId: updated.id,
+    username: updated.username,
+    action: 'SESSIONS_REVOKED',
+    actor: `ADMIN ${req.admin.adminName}`,
+    details: 'Admin revoked all active login sessions for this user',
+  });
+
+  logAdminAction({
+    id: crypto.randomUUID(),
+    adminName: req.admin.adminName,
+    action: 'USER_SESSIONS_REVOKED',
+    targetType: 'user',
+    targetId: updated.id,
+    details: `Revoked all active sessions for @${updated.username}`,
+  });
+
+  res.json({ ok: true, user: updated });
 });
 
 app.get('/api/admin/rooms', adminMiddleware, (_req, res) => {

@@ -17,7 +17,7 @@ import HistoryScreen from './screens/HistoryScreen';
 import SettingsScreen from './screens/SettingsScreen';
 import AdminLoginScreen from './screens/AdminLoginScreen';
 import AdminScreen from './screens/AdminScreen';
-import { Megaphone, X } from 'lucide-react';
+import { Megaphone, X, KeyRound, AlertCircle } from 'lucide-react';
 
 const ADMIN_SESSION_KEY = 'ludo_royale_admin_session_token';
 const ADMIN_LOGIN_PATH = '/admin-secure-login';
@@ -179,13 +179,125 @@ function AdminPortalRouter({ pathname, onPathChange }) {
   );
 }
 
+function ForcePasswordChangeModal({ user, onChangePassword, onLogout }) {
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setError('');
+    if (newPassword.length < 6) {
+      setError('New password must be at least 6 characters.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError('Passwords do not match.');
+      return;
+    }
+    setBusy(true);
+    try {
+      await onChangePassword({ currentPassword, newPassword, confirmPassword });
+    } catch (err) {
+      setError(err.message || 'Could not update password.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
+      <div className="max-w-md w-full rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-6 sm:p-8 space-y-5">
+        <div className="text-center space-y-2">
+          <div className="w-12 h-12 mx-auto rounded-2xl bg-amber-500/15 text-amber-500 flex items-center justify-center">
+            <KeyRound className="w-6 h-6" />
+          </div>
+          <h2 className="font-display text-xl font-black text-slate-900 dark:text-white">
+            Password Update Required
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            An administrator requires you to set a new password for <strong>@{user.username}</strong> before continuing.
+          </p>
+        </div>
+
+        {error && (
+          <div className="flex items-center gap-2 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-500 text-xs font-semibold">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="space-y-3.5">
+          <div>
+            <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+              Current Password
+            </label>
+            <input
+              type="password"
+              required
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+              New Password
+            </label>
+            <input
+              type="password"
+              required
+              minLength={6}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+              Confirm New Password
+            </label>
+            <input
+              type="password"
+              required
+              minLength={6}
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+            />
+          </div>
+          <div className="flex gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={onLogout}
+              className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-bold cursor-pointer"
+            >
+              Sign Out
+            </button>
+            <button
+              type="submit"
+              disabled={busy}
+              className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-extrabold text-xs cursor-pointer"
+            >
+              {busy ? 'Updating...' : 'Save New Password'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 function AppShell({ onOpenAdmin }) {
-  const { activePlayer } = useAuth();
+  const { user, activePlayer, changePassword, logout } = useAuth();
   const { room, connected, joinRoom, rematch, announcement, dismissAnnouncement } = useSocket();
 
   const [screen, setScreen] = useState('home');
   const [modeTab, setModeTab] = useState('single');
   const [authTab, setAuthTab] = useState('login');
+  const [resetToken, setResetToken] = useState('');
   const [inviteCode, setInviteCode] = useState('');
   const [localGameState, setLocalGameState] = useState(null);
   const [localConfig, setLocalConfig] = useState(null);
@@ -205,9 +317,15 @@ function AppShell({ onOpenAdmin }) {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, [onOpenAdmin]);
 
-  // Support shareable invite links like /?room=ABCDEF
+  // Support shareable invite links (/?room=ABCDEF) & password reset links (/?resetToken=...)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const rToken = params.get('resetToken');
+    if (rToken) {
+      setResetToken(rToken.trim());
+      setScreen('auth');
+      return;
+    }
     const code = params.get('room');
     if (code) {
       const clean = code.trim().toUpperCase();
@@ -317,7 +435,14 @@ function AppShell({ onOpenAdmin }) {
         {screen === 'home' && (
           <WelcomeScreen navigate={navigate} onQuickSingle={handleQuickSingle} />
         )}
-        {screen === 'auth' && <AuthScreen initialTab={authTab} navigate={navigate} />}
+        {screen === 'auth' && (
+          <AuthScreen
+            initialTab={authTab}
+            resetToken={resetToken}
+            onClearResetToken={() => setResetToken('')}
+            navigate={navigate}
+          />
+        )}
         {screen === 'modes' && (
           <ModeSelectScreen
             initialTab={modeTab}
@@ -369,6 +494,14 @@ function AppShell({ onOpenAdmin }) {
           AMAN
         </button>
       </footer>
+
+      {user?.mustChangePassword && (
+        <ForcePasswordChangeModal
+          user={user}
+          onChangePassword={changePassword}
+          onLogout={logout}
+        />
+      )}
     </div>
   );
 }

@@ -29,6 +29,12 @@ import {
   ChevronLeft,
   ChevronRight,
   UserPlus,
+  Link2,
+  Copy,
+  Check,
+  ShieldAlert,
+  History,
+  EyeOff,
 } from 'lucide-react';
 import { COLOR_META } from '@shared/ludoEngine';
 import AvatarBadge from '../components/AvatarBadge';
@@ -61,6 +67,9 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
   const [users, setUsers] = useState([]);
   const [matches, setMatches] = useState([]);
   const [auditLogs, setAuditLogs] = useState([]);
+  const [pwUsers, setPwUsers] = useState([]);
+  const [pwHistory, setPwHistory] = useState([]);
+  const [pwSearch, setPwSearch] = useState('');
   const [loading, setLoading] = useState(false);
 
   // User Gallery filters & pagination
@@ -73,6 +82,12 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
   const [lightboxUser, setLightboxUser] = useState(null);
   const [detailUser, setDetailUser] = useState(null);
   const [confirmDeleteUser, setConfirmDeleteUser] = useState(null);
+  const [resetLinkModal, setResetLinkModal] = useState(null);
+  const [copiedResetUrl, setCopiedResetUrl] = useState(false);
+  const [directResetUser, setDirectResetUser] = useState(null);
+  const [directNewPw, setDirectNewPw] = useState('');
+  const [showDirectPw, setShowDirectPw] = useState(false);
+  const [directForceChange, setDirectForceChange] = useState(true);
 
   // Announcements & Password Change
   const [globalText, setGlobalText] = useState('');
@@ -94,18 +109,21 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
       if (!tk) return;
       setLoading(true);
       try {
-        const [ov, rm, us, mt, al] = await Promise.all([
+        const [ov, rm, us, mt, al, pm] = await Promise.all([
           adminFetch('/api/admin/overview', tk),
           adminFetch('/api/admin/rooms', tk),
           adminFetch('/api/admin/users', tk),
           adminFetch('/api/admin/matches', tk),
           adminFetch('/api/admin/audit-logs', tk),
+          adminFetch('/api/admin/password-management', tk),
         ]);
         setOverview(ov);
         setRooms(rm.rooms || []);
         setUsers(us.users || []);
         setMatches(mt.matches || []);
         setAuditLogs(al.logs || []);
+        setPwUsers(pm.users || []);
+        setPwHistory(pm.history || []);
       } catch (err) {
         if (err.status === 401 || err.status === 403) {
           onSessionExpired?.(err.message || 'Admin session expired.');
@@ -299,6 +317,81 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
     return `/api/users/${encodeURIComponent(u.id)}/photo?token=${encodeURIComponent(adminToken)}`;
   };
 
+  const handleGenerateResetLink = async (u) => {
+    soundManager.playClick();
+    try {
+      const res = await adminFetch(`/api/admin/users/${encodeURIComponent(u.id)}/reset-link`, adminToken, {
+        method: 'POST',
+        body: JSON.stringify({ revokeSessions: true }),
+      });
+      const fullUrl = `${window.location.origin}${res.resetPath}`;
+      setCopiedResetUrl(false);
+      setResetLinkModal({ user: u, url: fullUrl, expiresAt: res.expiresAt });
+      showToast('success', `Generated 30-minute reset link for @${u.username} & revoked active sessions.`);
+      loadAll();
+    } catch (err) {
+      showToast('error', err.message || 'Could not generate reset link');
+    }
+  };
+
+  const handleDirectResetSubmit = async (e) => {
+    e.preventDefault();
+    if (!directResetUser) return;
+    if (directNewPw.length < 6) {
+      showToast('error', 'New password must be at least 6 characters.');
+      return;
+    }
+    soundManager.playClick();
+    try {
+      await adminFetch(`/api/admin/users/${encodeURIComponent(directResetUser.id)}/reset-password`, adminToken, {
+        method: 'POST',
+        body: JSON.stringify({
+          newPassword: directNewPw,
+          forceChangeNextLogin: directForceChange,
+        }),
+      });
+      showToast('success', `Reset password & revoked active sessions for @${directResetUser.username}.`);
+      setDirectResetUser(null);
+      setDirectNewPw('');
+      loadAll();
+    } catch (err) {
+      showToast('error', err.message || 'Password reset failed');
+    }
+  };
+
+  const handleToggleForceChange = async (u) => {
+    soundManager.playClick();
+    const nextVal = !u.mustChangePassword;
+    try {
+      await adminFetch(`/api/admin/users/${encodeURIComponent(u.id)}/force-password-change`, adminToken, {
+        method: 'POST',
+        body: JSON.stringify({ mustChange: nextVal }),
+      });
+      showToast(
+        'success',
+        nextVal
+          ? `Forced password change enabled at next login for @${u.username}.`
+          : `Cleared forced password change for @${u.username}.`
+      );
+      loadAll();
+    } catch (err) {
+      showToast('error', err.message || 'Action failed');
+    }
+  };
+
+  const handleRevokeSessions = async (u) => {
+    soundManager.playClick();
+    try {
+      await adminFetch(`/api/admin/users/${encodeURIComponent(u.id)}/revoke-sessions`, adminToken, {
+        method: 'POST',
+      });
+      showToast('success', `Revoked all active sessions for @${u.username}.`);
+      loadAll();
+    } catch (err) {
+      showToast('error', err.message || 'Failed to revoke sessions');
+    }
+  };
+
   // Filtered & paginated users
   const filteredUsers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -448,6 +541,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
       <div className="flex flex-wrap gap-2 p-1.5 rounded-2xl bg-slate-200/70 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
         {[
           { id: 'users', label: `User Photo Gallery (${users.length})` },
+          { id: 'passwords', label: `Password Management (${pwUsers.length})` },
           { id: 'rooms', label: `Live Rooms (${rooms.length})` },
           { id: 'matches', label: `Match Logs (${matches.length})` },
           { id: 'audit', label: `Registration & Audit Logs (${auditLogs.length})` },
@@ -664,6 +758,197 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
         </div>
       )}
 
+      {/* TAB: PASSWORD MANAGEMENT */}
+      {tab === 'passwords' && (
+        <div className="space-y-6">
+          <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 shadow-md space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-lg font-black text-slate-900 dark:text-white flex items-center gap-2">
+                  <KeyRound className="w-5 h-5 text-amber-500" />
+                  <span>User Password Management</span>
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Passwords are bcrypt-hashed and masked. Original passwords and hashes are never exposed.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 min-w-[240px]">
+                <Search className="w-4 h-4 text-slate-400 shrink-0" />
+                <input
+                  type="text"
+                  value={pwSearch}
+                  onChange={(e) => setPwSearch(e.target.value)}
+                  placeholder="Search user ID, name, username, email..."
+                  className="flex-1 bg-transparent text-xs text-slate-900 dark:text-white focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {pwUsers.length === 0 ? (
+              <div className="py-10 text-center text-sm text-slate-400">
+                No registered users yet.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-400">
+                      <th className="py-3 pr-4">User & ID</th>
+                      <th className="py-3 px-3">Email</th>
+                      <th className="py-3 px-3">Password</th>
+                      <th className="py-3 px-3">Password Status</th>
+                      <th className="py-3 px-3">Last Updated</th>
+                      <th className="py-3 px-3">Account</th>
+                      <th className="py-3 pl-3 text-right">Admin Controls</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/60">
+                    {pwUsers
+                      .filter((u) => {
+                        const q = pwSearch.trim().toLowerCase();
+                        if (!q) return true;
+                        return (
+                          u.id?.toLowerCase().includes(q) ||
+                          u.fullName?.toLowerCase().includes(q) ||
+                          u.username?.toLowerCase().includes(q) ||
+                          u.email?.toLowerCase().includes(q)
+                        );
+                      })
+                      .map((u) => (
+                        <tr key={u.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30">
+                          <td className="py-3.5 pr-4">
+                            <div className="font-bold text-slate-900 dark:text-white">{u.fullName}</div>
+                            <div className="text-amber-500 font-semibold">@{u.username}</div>
+                            <div className="text-[10px] font-mono text-slate-400 mt-0.5">{u.id}</div>
+                          </td>
+                          <td className="py-3.5 px-3 text-slate-600 dark:text-slate-300">
+                            {u.email || '—'}
+                          </td>
+                          <td className="py-3.5 px-3">
+                            <span className="font-mono tracking-widest px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-300 select-none">
+                              ••••••••
+                            </span>
+                          </td>
+                          <td className="py-3.5 px-3">
+                            <span
+                              className={`inline-flex items-center px-2.5 py-1 rounded-full text-[10px] font-extrabold ${
+                                u.mustChangePassword
+                                  ? 'bg-rose-500/15 text-rose-400'
+                                  : u.hasPendingReset
+                                  ? 'bg-amber-500/15 text-amber-400'
+                                  : 'bg-emerald-500/15 text-emerald-400'
+                              }`}
+                            >
+                              {u.passwordStatus}
+                            </span>
+                          </td>
+                          <td className="py-3.5 px-3 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                            {new Date(u.passwordUpdatedAt).toLocaleString()}
+                          </td>
+                          <td className="py-3.5 px-3">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${
+                                u.status === 'blocked'
+                                  ? 'bg-rose-500/15 text-rose-400'
+                                  : 'bg-emerald-500/15 text-emerald-400'
+                              }`}
+                            >
+                              {u.status}
+                            </span>
+                          </td>
+                          <td className="py-3.5 pl-3 text-right">
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleGenerateResetLink(u)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-sky-500/15 text-sky-400 hover:bg-sky-500/25 font-bold cursor-pointer"
+                                title="Generate time-limited reset link"
+                              >
+                                <Link2 className="w-3.5 h-3.5" /> Reset Link
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  soundManager.playClick();
+                                  setDirectResetUser(u);
+                                  setDirectNewPw('');
+                                  setDirectForceChange(true);
+                                  setShowDirectPw(false);
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/15 text-amber-400 hover:bg-amber-500/25 font-bold cursor-pointer"
+                                title="Reset user password directly"
+                              >
+                                <KeyRound className="w-3.5 h-3.5" /> Reset PW
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleToggleForceChange(u)}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg font-bold cursor-pointer ${
+                                  u.mustChangePassword
+                                    ? 'bg-rose-500 text-white'
+                                    : 'bg-slate-200 dark:bg-slate-800 text-slate-300 hover:bg-slate-700'
+                                }`}
+                                title="Toggle force password change at next login"
+                              >
+                                <ShieldAlert className="w-3.5 h-3.5" />
+                                {u.mustChangePassword ? 'Forced' : 'Force Change'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRevokeSessions(u)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-500/15 text-rose-400 hover:bg-rose-500/25 font-bold cursor-pointer"
+                                title="Revoke active user sessions"
+                              >
+                                <Ban className="w-3.5 h-3.5" /> Revoke
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Password Update History */}
+          <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 shadow-md space-y-3">
+            <div className="flex items-center gap-2 font-display font-extrabold text-base text-slate-900 dark:text-white">
+              <History className="w-5 h-5 text-amber-500" />
+              <span>Password Update History</span>
+            </div>
+            {pwHistory.length === 0 ? (
+              <div className="py-8 text-center text-sm text-slate-400">
+                No password update events recorded yet.
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-[360px] overflow-y-auto pr-1">
+                {pwHistory.map((item) => (
+                  <div
+                    key={item.id}
+                    className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="px-2 py-0.5 rounded-md font-mono font-extrabold text-[10px] bg-sky-500/15 text-sky-400">
+                          {item.action}
+                        </span>
+                        <span className="font-bold text-amber-500">@{item.username}</span>
+                        <span className="text-slate-400">• by {item.actor}</span>
+                      </div>
+                      <div className="text-slate-600 dark:text-slate-300">{item.details}</div>
+                    </div>
+                    <span className="text-[11px] text-slate-400">
+                      {new Date(item.createdAt).toLocaleString()}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* TAB 2: LIVE ROOMS */}
       {tab === 'rooms' && (
         <div className="space-y-4">
@@ -857,7 +1142,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
                 <div>• Total User Sixes Rolled: <strong>{overview.totalUserSixes}</strong></div>
                 <div>• Active WebSocket Clients: <strong>{overview.connectedSockets}</strong></div>
                 <div>• Photo Access: Role-gated (Owner or Admin only)</div>
-                <div>• Password Hashing: Scrypt + HMAC-SHA256 JWT</div>
+                <div>• Password Hashing: Bcrypt (cost 12) + HMAC-SHA256 JWT</div>
               </div>
             </div>
           </div>
@@ -1076,6 +1361,154 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* GENERATED PASSWORD RESET LINK MODAL */}
+      {resetLinkModal && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setResetLinkModal(null)}
+        >
+          <div
+            className="max-w-lg w-full rounded-3xl bg-slate-900 border border-slate-800 p-6 shadow-2xl space-y-4 text-white"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-sky-500/15 text-sky-400 flex items-center justify-center">
+                  <Link2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-display font-black text-base">
+                    Time-Limited Password Reset Link
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    For @{resetLinkModal.user.username} • Expires {new Date(resetLinkModal.expiresAt).toLocaleTimeString()}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetLinkModal(null)}
+                className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 font-mono text-xs text-amber-300 break-all select-all">
+              {resetLinkModal.url}
+            </div>
+
+            <p className="text-[11px] text-slate-400">
+              Share this secure one-time link with the user. It expires in 30 minutes and automatically revokes active sessions upon use.
+            </p>
+
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(resetLinkModal.url);
+                  setCopiedResetUrl(true);
+                  setTimeout(() => setCopiedResetUrl(false), 1800);
+                }}
+                className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-sky-400 to-indigo-500 text-slate-950 font-extrabold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                {copiedResetUrl ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                {copiedResetUrl ? 'Copied Reset Link!' : 'Copy Reset Link'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setResetLinkModal(null)}
+                className="px-4 py-2.5 rounded-xl bg-slate-800 font-bold text-xs cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ADMIN DIRECT RESET USER PASSWORD MODAL */}
+      {directResetUser && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setDirectResetUser(null)}
+        >
+          <form
+            onSubmit={handleDirectResetSubmit}
+            className="max-w-md w-full rounded-3xl bg-slate-900 border border-slate-800 p-6 shadow-2xl space-y-4 text-white"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="font-display font-black text-base">
+                  Reset Password — @{directResetUser.username}
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Sets a new bcrypt-hashed password and revokes all active user sessions.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDirectResetUser(null)}
+                className="p-2 rounded-xl bg-slate-800 text-slate-400 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-300 mb-1.5">
+                New Temporary Password
+              </label>
+              <div className="relative">
+                <input
+                  type={showDirectPw ? 'text' : 'password'}
+                  required
+                  minLength={6}
+                  value={directNewPw}
+                  onChange={(e) => setDirectNewPw(e.target.value)}
+                  placeholder="At least 6 characters"
+                  className="w-full px-3.5 pr-10 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowDirectPw((v) => !v)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  {showDirectPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={directForceChange}
+                onChange={(e) => setDirectForceChange(e.target.checked)}
+                className="accent-amber-500 w-4 h-4"
+              />
+              <span>Force user to change password at next login</span>
+            </label>
+
+            <div className="flex gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setDirectResetUser(null)}
+                className="px-4 py-2.5 rounded-xl bg-slate-800 font-bold text-xs cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-extrabold text-xs cursor-pointer"
+              >
+                Reset Password & Revoke Sessions
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

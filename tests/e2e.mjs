@@ -462,7 +462,130 @@ async function run() {
     assert.equal(deletedPhotoCheck.status, 404);
     console.log('✓ Admin delete user & photo cleanup verified');
 
-    // Audit Logs
+    // User Password Management (bcrypt, never expose hashes, reset link, direct reset, force change, revoke sessions)
+    const nonAdminPwMgmt = await fetch(`${BASE}/api/admin/password-management`, {
+      headers: { Authorization: `Bearer ${regData.token}` },
+    });
+    assert.equal(nonAdminPwMgmt.status, 403);
+
+    const pwMgmtRes = await fetch(`${BASE}/api/admin/password-management`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(pwMgmtRes.status, 200);
+    const pwMgmtJson = await pwMgmtRes.json();
+    const targetUserEntry = pwMgmtJson.users.find((u) => u.id === regData.user.id);
+    assert.ok(targetUserEntry);
+    assert.equal(targetUserEntry.password_hash, undefined);
+    assert.equal(targetUserEntry.passwordHash, undefined);
+    assert.ok(targetUserEntry.passwordUpdatedAt);
+    console.log('✓ Admin Password Management overview & hash redaction verified');
+
+    // Generate time-limited reset link -> revokes user session -> user resets via link
+    const resetLinkRes = await fetch(`${BASE}/api/admin/users/${regData.user.id}/reset-link`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${newAuth.token}`,
+      },
+      body: JSON.stringify({ revokeSessions: true }),
+    });
+    assert.equal(resetLinkRes.status, 200);
+    const resetLinkData = await resetLinkRes.json();
+    const resetTokenParam = new URL(`http://localhost${resetLinkData.resetPath}`).searchParams.get('resetToken');
+    assert.ok(resetTokenParam);
+
+    // Old user token was revoked
+    const revokedMe = await fetch(`${BASE}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${regData.token}` },
+    });
+    assert.equal(revokedMe.status, 401);
+
+    const verifyLinkRes = await fetch(`${BASE}/api/auth/reset-password/verify?token=${encodeURIComponent(resetTokenParam)}`);
+    assert.equal(verifyLinkRes.status, 200);
+
+    const applyResetRes = await fetch(`${BASE}/api/auth/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: resetTokenParam,
+        newPassword: 'user_reset_pw1',
+        confirmPassword: 'user_reset_pw1',
+      }),
+    });
+    assert.equal(applyResetRes.status, 200);
+
+    // Reusing consumed reset token fails
+    const reuseLinkRes = await fetch(`${BASE}/api/auth/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: resetTokenParam,
+        newPassword: 'user_reset_pw2',
+        confirmPassword: 'user_reset_pw2',
+      }),
+    });
+    assert.equal(reuseLinkRes.status, 400);
+    console.log('✓ Time-limited user reset link & session revocation verified');
+
+    // Admin direct reset with forceChangeNextLogin -> user logs in -> forced to change password
+    const directResetRes = await fetch(`${BASE}/api/admin/users/${regData.user.id}/reset-password`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${newAuth.token}`,
+      },
+      body: JSON.stringify({ newPassword: 'temp_pw_888', forceChangeNextLogin: true }),
+    });
+    assert.equal(directResetRes.status, 200);
+
+    const tempLoginRes = await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: `testuser_${uniq}`, password: 'temp_pw_888' }),
+    });
+    assert.equal(tempLoginRes.status, 200);
+    const tempLoginData = await tempLoginRes.json();
+    assert.equal(tempLoginData.user.mustChangePassword, true);
+
+    const forcedChangeRes = await fetch(`${BASE}/api/auth/change-password`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${tempLoginData.token}`,
+      },
+      body: JSON.stringify({
+        currentPassword: 'temp_pw_888',
+        newPassword: 'final_user_pw99',
+        confirmPassword: 'final_user_pw99',
+      }),
+    });
+    assert.equal(forcedChangeRes.status, 200);
+    const forcedData = await forcedChangeRes.json();
+    assert.equal(forcedData.user.mustChangePassword, false);
+
+    // Admin explicit revoke sessions
+    const revokeSessRes = await fetch(`${BASE}/api/admin/users/${regData.user.id}/revoke-sessions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(revokeSessRes.status, 200);
+    const afterRevokeMe = await fetch(`${BASE}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${forcedData.token}` },
+    });
+    assert.equal(afterRevokeMe.status, 401);
+    console.log('✓ Admin direct reset, forced change at login, and session revocation verified');
+
+    // Audit Logs & Password Update History
+    const pwMgmtAfter = await fetch(`${BASE}/api/admin/password-management`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    const pwMgmtAfterJson = await pwMgmtAfter.json();
+    assert.ok(pwMgmtAfterJson.history.some((h) => h.action === 'RESET_LINK_GENERATED'));
+    assert.ok(pwMgmtAfterJson.history.some((h) => h.action === 'USER_RESET_VIA_LINK'));
+    assert.ok(pwMgmtAfterJson.history.some((h) => h.action === 'ADMIN_DIRECT_RESET'));
+    assert.ok(pwMgmtAfterJson.history.some((h) => h.action === 'FORCED_CHANGE_COMPLETED'));
+    assert.ok(pwMgmtAfterJson.history.some((h) => h.action === 'SESSIONS_REVOKED'));
+
     const auditRes = await fetch(`${BASE}/api/admin/audit-logs`, {
       headers: { Authorization: `Bearer ${newAuth.token}` },
     });

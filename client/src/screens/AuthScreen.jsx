@@ -1,13 +1,20 @@
 import React, { useEffect, useState } from 'react';
-import { LogIn, UserPlus, AlertCircle, Sparkles, Camera } from 'lucide-react';
+import { LogIn, UserPlus, AlertCircle, Sparkles, Camera, KeyRound, CheckCircle2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { AVATARS } from '../utils/avatars';
 import CameraCapture from '../components/CameraCapture';
 import { soundManager } from '../utils/soundManager';
 
-export default function AuthScreen({ initialTab = 'login', navigate }) {
+export default function AuthScreen({ initialTab = 'login', resetToken = '', onClearResetToken, navigate }) {
   const { login, register } = useAuth();
-  const [tab, setTab] = useState(initialTab); // 'login' | 'register'
+  const [tab, setTab] = useState(resetToken ? 'reset' : initialTab); // 'login' | 'register' | 'reset'
+
+  // Reset via Admin-generated link state
+  const [resetInfo, setResetInfo] = useState(null);
+  const [resetCheckError, setResetCheckError] = useState('');
+  const [resetNewPw, setResetNewPw] = useState('');
+  const [resetConfirmPw, setResetConfirmPw] = useState('');
+  const [resetSuccessMsg, setResetSuccessMsg] = useState('');
 
   // Login fields
   const [identifier, setIdentifier] = useState('');
@@ -29,17 +36,35 @@ export default function AuthScreen({ initialTab = 'login', navigate }) {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    if (resetToken) {
+      setTab('reset');
+      setResetCheckError('');
+      setResetSuccessMsg('');
+      fetch(`/api/auth/reset-password/verify?token=${encodeURIComponent(resetToken)}`)
+        .then(async (res) => {
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.valid) throw new Error(data.error || 'Invalid or expired reset link.');
+          setResetInfo(data);
+        })
+        .catch((err) => {
+          setResetInfo(null);
+          setResetCheckError(err.message || 'Invalid or expired reset link.');
+        });
+      return;
+    }
     setTab(initialTab);
     if (initialTab === 'register') {
       setPhotoUploadToken('');
       setUploadedPreview('');
       setCameraTriggerKey((k) => k + 1);
     }
-  }, [initialTab]);
+  }, [initialTab, resetToken]);
 
   const switchTab = (nextTab) => {
     soundManager.playClick();
     setError('');
+    setResetSuccessMsg('');
+    onClearResetToken?.();
     setTab(nextTab);
     if (nextTab === 'register') {
       setPhotoUploadToken('');
@@ -123,6 +148,121 @@ export default function AuthScreen({ initialTab = 'login', navigate }) {
     }
   };
 
+  const handleResetSubmit = async (e) => {
+    e.preventDefault();
+    setError('');
+    if (resetNewPw.length < 6) {
+      setError('New password must be at least 6 characters.');
+      return;
+    }
+    if (resetNewPw !== resetConfirmPw) {
+      setError('Passwords do not match.');
+      return;
+    }
+    setBusy(true);
+    soundManager.playClick();
+    try {
+      const res = await fetch('/api/auth/reset-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token: resetToken,
+          newPassword: resetNewPw,
+          confirmPassword: resetConfirmPw,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not reset password.');
+      setResetNewPw('');
+      setResetConfirmPw('');
+      onClearResetToken?.();
+      window.history.replaceState({}, '', '/');
+      setResetSuccessMsg(data.message || 'Password updated! Sign in with your new password.');
+      setTab('login');
+    } catch (err) {
+      setError(err.message || 'Password reset failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (tab === 'reset') {
+    return (
+      <div className="max-w-md mx-auto px-4 py-10">
+        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-6 sm:p-8 space-y-5">
+          <div className="text-center space-y-2">
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-gradient-to-br from-amber-400 to-orange-500 flex items-center justify-center shadow-lg">
+              <KeyRound className="w-7 h-7 text-slate-950" />
+            </div>
+            <h1 className="font-display text-2xl font-extrabold text-slate-900 dark:text-white">
+              Set New Password
+            </h1>
+            {resetInfo && (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Resetting password for <strong>{resetInfo.fullName}</strong> (@{resetInfo.username})
+              </p>
+            )}
+          </div>
+
+          {(resetCheckError || error) && (
+            <div className="flex items-center gap-2 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-500 text-xs font-semibold">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{resetCheckError || error}</span>
+            </div>
+          )}
+
+          {resetInfo ? (
+            <form onSubmit={handleResetSubmit} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                  New Password *
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={resetNewPw}
+                  onChange={(e) => setResetNewPw(e.target.value)}
+                  placeholder="At least 6 characters"
+                  className="w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                  Confirm New Password *
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={resetConfirmPw}
+                  onChange={(e) => setResetConfirmPw(e.target.value)}
+                  placeholder="Re-enter new password"
+                  className="w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full py-3 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-extrabold text-sm shadow-lg hover:brightness-105 disabled:opacity-60 cursor-pointer"
+              >
+                {busy ? 'Saving...' : 'Update Password'}
+              </button>
+            </form>
+          ) : (
+            <button
+              type="button"
+              onClick={() => switchTab('login')}
+              className="w-full py-3 rounded-2xl bg-slate-100 dark:bg-slate-800 font-bold text-xs cursor-pointer"
+            >
+              Back to Sign In
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className={`${tab === 'register' ? 'max-w-3xl' : 'max-w-md'} mx-auto px-4 py-8 sm:py-10 transition-all`}>
       <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-6 sm:p-8 space-y-6">
@@ -163,6 +303,13 @@ export default function AuthScreen({ initialTab = 'login', navigate }) {
             <UserPlus className="w-4 h-4" /> Register
           </button>
         </div>
+
+        {resetSuccessMsg && (
+          <div className="flex items-center gap-2 p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 text-xs font-semibold">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{resetSuccessMsg}</span>
+          </div>
+        )}
 
         {error && (
           <div className="flex items-center gap-2 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 text-xs font-semibold">

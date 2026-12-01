@@ -91,6 +91,26 @@ db.exec(`
     consumed INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS user_password_resets (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS password_update_history (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    username TEXT NOT NULL,
+    action TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    details TEXT,
+    created_at INTEGER NOT NULL
+  );
 `);
 
 // Safe column migrations for existing databases
@@ -101,12 +121,16 @@ const migrations = [
   ['photo_path', `ALTER TABLE users ADD COLUMN photo_path TEXT`],
   ['status', `ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`],
   ['role', `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`],
+  ['password_updated_at', `ALTER TABLE users ADD COLUMN password_updated_at INTEGER`],
+  ['must_change_password', `ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0`],
+  ['session_version', `ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1`],
 ];
 for (const [col, sql] of migrations) {
   if (!userColumns.has(col)) {
     db.exec(sql);
   }
 }
+db.exec(`UPDATE users SET password_updated_at = created_at WHERE password_updated_at IS NULL`);
 
 export function logAdminAction({ id, adminName = 'AMAN', action, targetType = null, targetId = null, details = '' }) {
   db.prepare(`
@@ -261,9 +285,11 @@ export function createUser({
   const stmt = db.prepare(`
     INSERT INTO users (
       id, username, email, full_name, display_name, mobile,
-      password_hash, photo_path, avatar, status, role, created_at, updated_at
+      password_hash, photo_path, avatar, status, role,
+      password_updated_at, must_change_password, session_version,
+      created_at, updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)
   `);
   stmt.run(
     id,
@@ -277,6 +303,7 @@ export function createUser({
     avatar,
     status,
     role,
+    now,
     now,
     now
   );
@@ -293,6 +320,9 @@ export function getUserById(id) {
            avatar,
            COALESCE(status, 'active') AS status,
            COALESCE(role, 'user') AS role,
+           COALESCE(password_updated_at, created_at) AS passwordUpdatedAt,
+           COALESCE(must_change_password, 0) AS mustChangePassword,
+           COALESCE(session_version, 1) AS sessionVersion,
            games_played AS gamesPlayed, wins, captures, sixes_rolled AS sixesRolled,
            win_streak AS winStreak, best_streak AS bestStreak, created_at AS createdAt
     FROM users WHERE id = ?
@@ -311,6 +341,9 @@ export function getUserById(id) {
     avatar: row.avatar,
     status: row.status,
     role: row.role,
+    passwordUpdatedAt: row.passwordUpdatedAt,
+    mustChangePassword: Boolean(row.mustChangePassword),
+    sessionVersion: row.sessionVersion,
     gamesPlayed: row.gamesPlayed,
     wins: row.wins,
     captures: row.captures,
@@ -319,6 +352,15 @@ export function getUserById(id) {
     bestStreak: row.bestStreak,
     createdAt: row.createdAt,
   };
+}
+
+export function getUserSessionSecurity(id) {
+  return db.prepare(`
+    SELECT id, COALESCE(status, 'active') AS status,
+           COALESCE(session_version, 1) AS sessionVersion,
+           COALESCE(must_change_password, 0) AS mustChangePassword
+    FROM users WHERE id = ?
+  `).get(id) || null;
 }
 
 export function getUserPhotoPath(id) {
@@ -475,8 +517,128 @@ export function setUserStatus(id, status) {
 export function deleteUserById(id) {
   const existing = db.prepare(`SELECT photo_path AS photoPath FROM users WHERE id = ?`).get(id);
   if (!existing) return { deleted: false, photoPath: null };
+  db.prepare(`DELETE FROM user_password_resets WHERE user_id = ?`).run(id);
   const res = db.prepare(`DELETE FROM users WHERE id = ?`).run(id);
   return { deleted: res.changes > 0, photoPath: existing.photoPath || null };
+}
+
+export function recordPasswordHistory({ id, userId, username, action, actor, details = '' }) {
+  db.prepare(`
+    INSERT INTO password_update_history (id, user_id, username, action, actor, details, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(id, userId, username, action, actor, details, Date.now());
+}
+
+export function getPasswordUpdateHistory(limit = 150) {
+  return db.prepare(`
+    SELECT id, user_id AS userId, username, action, actor, details, created_at AS createdAt
+    FROM password_update_history
+    ORDER BY created_at DESC
+    LIMIT ?
+  `).all(limit);
+}
+
+export function createUserResetToken({ id, userId, tokenHash, expiresAt, createdBy = 'AMAN' }) {
+  db.prepare(`UPDATE user_password_resets SET used = 1 WHERE user_id = ? AND used = 0`).run(userId);
+  db.prepare(`
+    INSERT INTO user_password_resets (id, user_id, token_hash, expires_at, used, created_by, created_at)
+    VALUES (?, ?, ?, ?, 0, ?, ?)
+  `).run(id, userId, tokenHash, expiresAt, createdBy, Date.now());
+}
+
+export function getValidUserResetToken(tokenHash) {
+  const row = db.prepare(`
+    SELECT r.id, r.user_id AS userId, r.expires_at AS expiresAt, r.used,
+           u.username, COALESCE(u.full_name, u.display_name) AS fullName, u.email
+    FROM user_password_resets r
+    JOIN users u ON u.id = r.user_id
+    WHERE r.token_hash = ?
+  `).get(tokenHash);
+  if (!row || row.used || row.expiresAt < Date.now()) return null;
+  return row;
+}
+
+export function markUserResetTokenUsed(id) {
+  db.prepare(`UPDATE user_password_resets SET used = 1 WHERE id = ?`).run(id);
+}
+
+export function updateUserPasswordAndRevoke({ userId, passwordHash, mustChangePassword = false }) {
+  const now = Date.now();
+  db.prepare(`
+    UPDATE users
+    SET password_hash = ?,
+        password_updated_at = ?,
+        must_change_password = ?,
+        session_version = COALESCE(session_version, 1) + 1,
+        updated_at = ?
+    WHERE id = ?
+  `).run(passwordHash, now, mustChangePassword ? 1 : 0, now, userId);
+  return getUserById(userId);
+}
+
+export function setUserMustChangePassword(userId, mustChange) {
+  db.prepare(`
+    UPDATE users
+    SET must_change_password = ?,
+        updated_at = ?
+    WHERE id = ?
+  `).run(mustChange ? 1 : 0, Date.now(), userId);
+  return getUserById(userId);
+}
+
+export function revokeUserSessions(userId) {
+  db.prepare(`
+    UPDATE users
+    SET session_version = COALESCE(session_version, 1) + 1,
+        updated_at = ?
+    WHERE id = ?
+  `).run(Date.now(), userId);
+  return getUserById(userId);
+}
+
+export function getUsersPasswordOverview() {
+  const now = Date.now();
+  const rows = db.prepare(`
+    SELECT u.id,
+           COALESCE(u.full_name, u.display_name) AS fullName,
+           u.username,
+           u.email,
+           COALESCE(u.status, 'active') AS status,
+           COALESCE(u.password_updated_at, u.created_at) AS passwordUpdatedAt,
+           COALESCE(u.must_change_password, 0) AS mustChangePassword,
+           COALESCE(u.session_version, 1) AS sessionVersion,
+           u.created_at AS createdAt,
+           (
+             SELECT MAX(r.expires_at)
+             FROM user_password_resets r
+             WHERE r.user_id = u.id AND r.used = 0 AND r.expires_at > ?
+           ) AS pendingResetExpiresAt
+    FROM users u
+    ORDER BY u.created_at DESC
+  `).all(now);
+
+  return rows.map((r) => {
+    const hasPendingReset = Boolean(r.pendingResetExpiresAt);
+    const mustChange = Boolean(r.mustChangePassword);
+    let passwordStatus = 'Active (Hashed)';
+    if (mustChange) passwordStatus = 'Force Change Required';
+    else if (hasPendingReset) passwordStatus = 'Reset Link Pending';
+
+    return {
+      id: r.id,
+      fullName: r.fullName,
+      username: r.username,
+      email: r.email,
+      status: r.status,
+      passwordStatus,
+      passwordUpdatedAt: r.passwordUpdatedAt,
+      mustChangePassword: mustChange,
+      hasPendingReset,
+      pendingResetExpiresAt: r.pendingResetExpiresAt || null,
+      sessionVersion: r.sessionVersion,
+      createdAt: r.createdAt,
+    };
+  });
 }
 
 export function resetUserStatsById(id) {

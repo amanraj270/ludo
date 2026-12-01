@@ -103,6 +103,16 @@ export function AuthProvider({ children }) {
     setUser(null);
   };
 
+  const changePassword = async ({ currentPassword, newPassword, confirmPassword }) => {
+    const data = await apiRequest('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword, confirmPassword }),
+    });
+    if (data.token) setStoredToken(data.token);
+    if (data.user) setUser({ ...data.user, isGuest: false });
+    return data.user;
+  };
+
   const updateProfile = async ({ displayName, avatar }) => {
     if (user) {
       const data = await apiRequest('/api/profile', {
@@ -136,6 +146,7 @@ export function AuthProvider({ children }) {
         login,
         register,
         logout,
+        changePassword,
         updateProfile,
         refreshUser,
       }}

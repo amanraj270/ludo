@@ -1,21 +1,28 @@
 import crypto from 'node:crypto';
-import { getAdminSession, revokeAdminSession, touchAdminSession } from './db.js';
+import bcrypt from 'bcryptjs';
+import { getAdminSession, revokeAdminSession, touchAdminSession, getUserSessionSecurity } from './db.js';
 
 const SECRET = process.env.LUDO_JWT_SECRET || 'ludo-royale-dev-secret-change-in-prod-2026';
 
 export function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
+  return bcrypt.hashSync(String(password), 12);
 }
 
 export function verifyPassword(password, storedHash) {
-  const [salt, keyHex] = String(storedHash).split(':');
+  const hashStr = String(storedHash || '');
+  if (hashStr.startsWith('$2a$') || hashStr.startsWith('$2b$') || hashStr.startsWith('$2y$')) {
+    return bcrypt.compareSync(String(password), hashStr);
+  }
+  const [salt, keyHex] = hashStr.split(':');
   if (!salt || !keyHex) return false;
-  const derived = crypto.scryptSync(password, salt, 64);
+  const derived = crypto.scryptSync(String(password), salt, 64);
   const keyBuf = Buffer.from(keyHex, 'hex');
   if (derived.length !== keyBuf.length) return false;
   return crypto.timingSafeEqual(derived, keyBuf);
+}
+
+export function hashOpaqueToken(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
 }
 
 function base64url(input) {
@@ -109,6 +116,16 @@ export function authMiddleware(req, res, next) {
   const decoded = verifyToken(token);
   if (!decoded) {
     return res.status(401).json({ error: 'Invalid or expired session token' });
+  }
+  const sec = getUserSessionSecurity(decoded.id);
+  if (!sec) {
+    return res.status(401).json({ error: 'User account not found' });
+  }
+  if (sec.status === 'blocked') {
+    return res.status(403).json({ error: 'Your account has been blocked by the administrator.' });
+  }
+  if (decoded.sv !== undefined && decoded.sv !== sec.sessionVersion) {
+    return res.status(401).json({ error: 'Session revoked. Please sign in again.' });
   }
   req.user = decoded;
   next();
