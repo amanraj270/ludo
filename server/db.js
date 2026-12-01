@@ -111,6 +111,24 @@ db.exec(`
     details TEXT,
     created_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS visitor_devices (
+    visitor_id TEXT PRIMARY KEY,
+    brand TEXT NOT NULL DEFAULT 'Unknown Brand',
+    phone_model TEXT NOT NULL DEFAULT 'Unknown Model',
+    os_name TEXT NOT NULL DEFAULT 'Unknown OS',
+    os_version TEXT NOT NULL DEFAULT '',
+    browser_name TEXT NOT NULL DEFAULT 'Unknown Browser',
+    browser_version TEXT NOT NULL DEFAULT '',
+    screen_resolution TEXT NOT NULL DEFAULT '',
+    device_type TEXT NOT NULL DEFAULT 'Desktop',
+    first_visit_at INTEGER NOT NULL,
+    last_visit_at INTEGER NOT NULL,
+    visit_count INTEGER NOT NULL DEFAULT 1,
+    is_registered INTEGER NOT NULL DEFAULT 0,
+    user_id TEXT,
+    username TEXT
+  );
 `);
 
 // Safe column migrations for existing databases
@@ -639,6 +657,216 @@ export function getUsersPasswordOverview() {
       createdAt: r.createdAt,
     };
   });
+}
+
+export function recordVisitorDevice({
+  visitorId,
+  brand = 'Unknown Brand',
+  phoneModel = 'Unknown Model',
+  osName = 'Unknown OS',
+  osVersion = '',
+  browserName = 'Unknown Browser',
+  browserVersion = '',
+  screenResolution = '',
+  deviceType = 'Desktop',
+  isRegistered = false,
+  userId = null,
+  username = null,
+  syncOnly = false,
+}) {
+  const now = Date.now();
+  const existing = db.prepare(`SELECT * FROM visitor_devices WHERE visitor_id = ?`).get(visitorId);
+
+  if (!existing) {
+    db.prepare(`
+      INSERT INTO visitor_devices (
+        visitor_id, brand, phone_model, os_name, os_version,
+        browser_name, browser_version, screen_resolution, device_type,
+        first_visit_at, last_visit_at, visit_count, is_registered, user_id, username
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+    `).run(
+      visitorId,
+      brand,
+      phoneModel,
+      osName,
+      osVersion,
+      browserName,
+      browserVersion,
+      screenResolution,
+      deviceType,
+      now,
+      now,
+      isRegistered ? 1 : 0,
+      userId,
+      username
+    );
+  } else {
+    const nextBrand = brand && brand !== 'Unknown Brand' ? brand : existing.brand;
+    const nextModel = phoneModel && phoneModel !== 'Unknown Model' ? phoneModel : existing.phone_model;
+    const nextOs = osName && osName !== 'Unknown OS' ? osName : existing.os_name;
+    const nextOsVer = osVersion || existing.os_version;
+    const nextBrowser = browserName && browserName !== 'Unknown Browser' ? browserName : existing.browser_name;
+    const nextBrowserVer = browserVersion || existing.browser_version;
+    const nextScreen = screenResolution || existing.screen_resolution;
+    const nextType = deviceType || existing.device_type;
+    const nextRegistered = isRegistered || existing.is_registered ? 1 : 0;
+    const nextUserId = userId || existing.user_id;
+    const nextUsername = username || existing.username;
+
+    db.prepare(`
+      UPDATE visitor_devices
+      SET brand = ?,
+          phone_model = ?,
+          os_name = ?,
+          os_version = ?,
+          browser_name = ?,
+          browser_version = ?,
+          screen_resolution = ?,
+          device_type = ?,
+          last_visit_at = ?,
+          visit_count = visit_count + ?,
+          is_registered = ?,
+          user_id = ?,
+          username = ?
+      WHERE visitor_id = ?
+    `).run(
+      nextBrand,
+      nextModel,
+      nextOs,
+      nextOsVer,
+      nextBrowser,
+      nextBrowserVer,
+      nextScreen,
+      nextType,
+      now,
+      syncOnly ? 0 : 1,
+      nextRegistered,
+      nextUserId,
+      nextUsername,
+      visitorId
+    );
+  }
+
+  return getVisitorDeviceById(visitorId);
+}
+
+export function getVisitorDeviceById(visitorId) {
+  const row = db.prepare(`
+    SELECT visitor_id AS visitorId,
+           brand,
+           phone_model AS phoneModel,
+           os_name AS osName,
+           os_version AS osVersion,
+           browser_name AS browserName,
+           browser_version AS browserVersion,
+           screen_resolution AS screenResolution,
+           device_type AS deviceType,
+           first_visit_at AS firstVisitAt,
+           last_visit_at AS lastVisitAt,
+           visit_count AS visitCount,
+           is_registered AS isRegistered,
+           user_id AS userId,
+           username
+    FROM visitor_devices
+    WHERE visitor_id = ?
+  `).get(visitorId);
+  if (!row) return null;
+  return { ...row, isRegistered: Boolean(row.isRegistered) };
+}
+
+export function getAllVisitorDevices(limit = 500) {
+  const rows = db.prepare(`
+    SELECT visitor_id AS visitorId,
+           brand,
+           phone_model AS phoneModel,
+           os_name AS osName,
+           os_version AS osVersion,
+           browser_name AS browserName,
+           browser_version AS browserVersion,
+           screen_resolution AS screenResolution,
+           device_type AS deviceType,
+           first_visit_at AS firstVisitAt,
+           last_visit_at AS lastVisitAt,
+           visit_count AS visitCount,
+           is_registered AS isRegistered,
+           user_id AS userId,
+           username
+    FROM visitor_devices
+    ORDER BY last_visit_at DESC
+    LIMIT ?
+  `).all(limit);
+  return rows.map((r) => ({ ...r, isRegistered: Boolean(r.isRegistered) }));
+}
+
+export function getVisitorDeviceStats() {
+  const devices = getAllVisitorDevices(1000);
+  let newVisitors = 0;
+  let returningVisitors = 0;
+  let mobileCount = 0;
+  let tabletCount = 0;
+  let desktopCount = 0;
+  let androidCount = 0;
+  let iosCount = 0;
+  let otherOsCount = 0;
+  let registeredCount = 0;
+  let guestCount = 0;
+
+  const modelCounts = new Map();
+  const brandCounts = new Map();
+
+  for (const d of devices) {
+    if (d.visitCount <= 1) newVisitors += 1;
+    else returningVisitors += 1;
+
+    if (d.deviceType === 'Mobile') mobileCount += 1;
+    else if (d.deviceType === 'Tablet') tabletCount += 1;
+    else desktopCount += 1;
+
+    if (d.osName === 'Android') androidCount += 1;
+    else if (d.osName === 'iOS') iosCount += 1;
+    else otherOsCount += 1;
+
+    if (d.isRegistered) registeredCount += 1;
+    else guestCount += 1;
+
+    if (d.phoneModel && d.phoneModel !== 'Unknown Model') {
+      const key = `${d.brand}|||${d.phoneModel}`;
+      modelCounts.set(key, (modelCounts.get(key) || 0) + 1);
+    }
+    if (d.brand && d.brand !== 'Unknown Brand') {
+      brandCounts.set(d.brand, (brandCounts.get(d.brand) || 0) + 1);
+    }
+  }
+
+  const topModels = Array.from(modelCounts.entries())
+    .map(([key, count]) => {
+      const [brand, phoneModel] = key.split('|||');
+      return { brand, phoneModel, count };
+    })
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 6);
+
+  const topBrands = Array.from(brandCounts.entries())
+    .map(([brand, count]) => ({ brand, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 8);
+
+  return {
+    totalVisitors: devices.length,
+    newVisitors,
+    returningVisitors,
+    mobileCount,
+    tabletCount,
+    desktopCount,
+    androidCount,
+    iosCount,
+    otherOsCount,
+    registeredCount,
+    guestCount,
+    topModels,
+    topBrands,
+  };
 }
 
 export function resetUserStatsById(id) {

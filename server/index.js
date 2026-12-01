@@ -44,6 +44,9 @@ import {
   setUserMustChangePassword,
   revokeUserSessions,
   getUsersPasswordOverview,
+  recordVisitorDevice,
+  getAllVisitorDevices,
+  getVisitorDeviceStats,
 } from './db.js';
 import {
   saveCapturedPhoto,
@@ -404,6 +407,72 @@ app.get('/api/users/:id/photo', (req, res) => {
 
   res.setHeader('Cache-Control', 'private, no-store');
   res.sendFile(fullPath);
+});
+
+app.post('/api/visitors/track', (req, res) => {
+  try {
+    const body = req.body || {};
+    if (body.imei !== undefined || body.serialNumber !== undefined || body.macAddress !== undefined) {
+      return res.status(400).json({ error: 'Restricted device identifiers are not permitted.' });
+    }
+
+    const rawVisitorId = String(body.visitorId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(rawVisitorId)) {
+      return res.status(400).json({ error: 'Valid first-party visitorId is required.' });
+    }
+
+    const clean = (val, fallback, maxLen = 64) => {
+      const s = String(val || '').trim();
+      return s ? s.slice(0, maxLen) : fallback;
+    };
+
+    const allowedTypes = new Set(['Mobile', 'Tablet', 'Desktop']);
+    const deviceType = allowedTypes.has(body.deviceType) ? body.deviceType : 'Desktop';
+
+    // Verify optional user Bearer token on server rather than trusting client-supplied user ID
+    let isRegistered = false;
+    let userId = null;
+    let username = null;
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+    if (token) {
+      const decoded = verifyToken(token);
+      if (decoded?.id) {
+        const dbUser = getUserById(decoded.id);
+        if (dbUser && decoded.sv === dbUser.sessionVersion) {
+          isRegistered = true;
+          userId = dbUser.id;
+          username = dbUser.username;
+        }
+      }
+    }
+
+    const saved = recordVisitorDevice({
+      visitorId: rawVisitorId,
+      brand: clean(body.brand, 'Unknown Brand', 48),
+      phoneModel: clean(body.phoneModel, 'Unknown Model', 64),
+      osName: clean(body.osName, 'Unknown OS', 40),
+      osVersion: clean(body.osVersion, '', 32),
+      browserName: clean(body.browserName, 'Unknown Browser', 48),
+      browserVersion: clean(body.browserVersion, '', 32),
+      screenResolution: clean(body.screenResolution, '', 32),
+      deviceType,
+      isRegistered,
+      userId,
+      username,
+      syncOnly: Boolean(body.syncOnly),
+    });
+
+    res.status(201).json({
+      ok: true,
+      visitorId: saved.visitorId,
+      visitCount: saved.visitCount,
+      isRegistered: saved.isRegistered,
+    });
+  } catch (err) {
+    console.error('Visitor tracking error:', err);
+    res.status(500).json({ error: 'Failed to record visitor device information.' });
+  }
 });
 
 app.put('/api/profile', authMiddleware, (req, res) => {
@@ -975,6 +1044,62 @@ app.post('/api/admin/users/:id/revoke-sessions', adminMiddleware, (req, res) => 
   });
 
   res.json({ ok: true, user: updated });
+});
+
+app.get('/api/admin/devices', adminMiddleware, (_req, res) => {
+  res.json({
+    devices: getAllVisitorDevices(500),
+    stats: getVisitorDeviceStats(),
+  });
+});
+
+app.get('/api/admin/devices/export.csv', adminMiddleware, (req, res) => {
+  const devices = getAllVisitorDevices(1000);
+  const escapeCsv = (val) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+  const headers = [
+    'Visitor ID',
+    'Brand',
+    'Phone Model',
+    'OS',
+    'OS Version',
+    'Browser',
+    'Browser Version',
+    'Screen Resolution',
+    'Device Type',
+    'Status',
+    'Username',
+    'Total Visits',
+    'First Visit',
+    'Last Visit',
+  ];
+  const rows = devices.map((d) => [
+    d.visitorId,
+    d.brand,
+    d.phoneModel,
+    d.osName,
+    d.osVersion,
+    d.browserName,
+    d.browserVersion,
+    d.screenResolution,
+    d.deviceType,
+    d.isRegistered ? 'Registered' : 'Guest',
+    d.username || '',
+    d.visitCount,
+    new Date(d.firstVisitAt).toISOString(),
+    new Date(d.lastVisitAt).toISOString(),
+  ]);
+  const csv = [headers.map(escapeCsv).join(','), ...rows.map((r) => r.map(escapeCsv).join(','))].join('\n');
+
+  logAdminAction({
+    id: crypto.randomUUID(),
+    adminName: req.admin.adminName,
+    action: 'DEVICE_CSV_EXPORTED',
+    details: `Exported ${devices.length} visitor device record(s) to CSV`,
+  });
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="ludo-royale-devices.csv"');
+  res.send(csv);
 });
 
 app.get('/api/admin/rooms', adminMiddleware, (_req, res) => {

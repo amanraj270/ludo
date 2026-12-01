@@ -575,6 +575,115 @@ async function run() {
     assert.equal(afterRevokeMe.status, 401);
     console.log('✓ Admin direct reset, forced change at login, and session revocation verified');
 
+    // Device Detection & Admin Device Monitoring tests
+    const freshLogin = await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: `testuser_${uniq}`, password: 'final_user_pw99' }),
+    });
+    const freshUserAuth = await freshLogin.json();
+
+    const imeiRejected = await fetch(`${BASE}/api/visitors/track`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visitorId: `vis-${uniq}-1`, imei: '123456789012345' }),
+    });
+    assert.equal(imeiRejected.status, 400);
+
+    const visId = `vis-${uniq}-phone`;
+    const firstVisitRes = await fetch(`${BASE}/api/visitors/track`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        visitorId: visId,
+        brand: 'Samsung',
+        phoneModel: 'SM-S918B',
+        osName: 'Android',
+        osVersion: '14',
+        browserName: 'Chrome',
+        browserVersion: '130.0',
+        screenResolution: '412 x 915',
+        deviceType: 'Mobile',
+      }),
+    });
+    assert.equal(firstVisitRes.status, 201);
+    const firstVisitData = await firstVisitRes.json();
+    assert.equal(firstVisitData.visitCount, 1);
+    assert.equal(firstVisitData.isRegistered, false);
+
+    // Returning visit with authenticated user token updates visitCount=2 and links Registered account
+    const returnVisitRes = await fetch(`${BASE}/api/visitors/track`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${freshUserAuth.token}`,
+      },
+      body: JSON.stringify({
+        visitorId: visId,
+        brand: 'Samsung',
+        phoneModel: 'SM-S918B',
+        osName: 'Android',
+        osVersion: '14',
+        browserName: 'Chrome',
+        browserVersion: '130.0',
+        screenResolution: '412 x 915',
+        deviceType: 'Mobile',
+      }),
+    });
+    assert.equal(returnVisitRes.status, 201);
+    const returnVisitData = await returnVisitRes.json();
+    assert.equal(returnVisitData.visitCount, 2);
+    assert.equal(returnVisitData.isRegistered, true);
+
+    // Missing phone model defaults to 'Unknown Model'
+    const unknownModelRes = await fetch(`${BASE}/api/visitors/track`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        visitorId: `vis-${uniq}-desk`,
+        brand: 'Unknown Brand',
+        phoneModel: '',
+        osName: 'Windows',
+        osVersion: '11',
+        browserName: 'Edge',
+        browserVersion: '130.0',
+        screenResolution: '1920 x 1080',
+        deviceType: 'Desktop',
+      }),
+    });
+    assert.equal(unknownModelRes.status, 201);
+
+    // Non-admin user blocked from Admin Device Monitoring API
+    const nonAdminDevices = await fetch(`${BASE}/api/admin/devices`, {
+      headers: { Authorization: `Bearer ${freshUserAuth.token}` },
+    });
+    assert.equal(nonAdminDevices.status, 403);
+
+    // Admin fetches devices & usage stats
+    const adminDevicesRes = await fetch(`${BASE}/api/admin/devices`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(adminDevicesRes.status, 200);
+    const adminDevicesJson = await adminDevicesRes.json();
+    const samsungRec = adminDevicesJson.devices.find((d) => d.visitorId === visId);
+    const deskRec = adminDevicesJson.devices.find((d) => d.visitorId === `vis-${uniq}-desk`);
+    assert.ok(samsungRec);
+    assert.equal(samsungRec.brand, 'Samsung');
+    assert.equal(samsungRec.phoneModel, 'SM-S918B');
+    assert.equal(samsungRec.visitCount, 2);
+    assert.equal(samsungRec.isRegistered, true);
+    assert.equal(deskRec.phoneModel, 'Unknown Model');
+    assert.ok(adminDevicesJson.stats.totalVisitors >= 2);
+    assert.ok(adminDevicesJson.stats.topModels.some((m) => m.phoneModel === 'SM-S918B'));
+
+    const deviceCsvRes = await fetch(`${BASE}/api/admin/devices/export.csv`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(deviceCsvRes.status, 200);
+    const deviceCsvText = await deviceCsvRes.text();
+    assert.ok(deviceCsvText.includes('SM-S918B'));
+    console.log('✓ Automatic device tracking, Admin Device Monitoring, and CSV export verified');
+
     // Audit Logs & Password Update History
     const pwMgmtAfter = await fetch(`${BASE}/api/admin/password-management`, {
       headers: { Authorization: `Bearer ${newAuth.token}` },

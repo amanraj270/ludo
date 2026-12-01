@@ -18,6 +18,7 @@ import SettingsScreen from './screens/SettingsScreen';
 import AdminLoginScreen from './screens/AdminLoginScreen';
 import AdminScreen from './screens/AdminScreen';
 import { Megaphone, X, KeyRound, AlertCircle } from 'lucide-react';
+import { detectDeviceInfo } from './utils/deviceDetector';
 
 const ADMIN_SESSION_KEY = 'ludo_royale_admin_session_token';
 const ADMIN_LOGIN_PATH = '/admin-secure-login';
@@ -291,7 +292,7 @@ function ForcePasswordChangeModal({ user, onChangePassword, onLogout }) {
 }
 
 function AppShell({ onOpenAdmin }) {
-  const { user, activePlayer, changePassword, logout } = useAuth();
+  const { user, authToken, activePlayer, changePassword, logout } = useAuth();
   const { room, connected, joinRoom, rematch, announcement, dismissAnnouncement } = useSocket();
 
   const [screen, setScreen] = useState('home');
@@ -303,6 +304,36 @@ function AppShell({ onOpenAdmin }) {
   const [localConfig, setLocalConfig] = useState(null);
   const [finishedState, setFinishedState] = useState(null);
   const [isOnlineMatch, setIsOnlineMatch] = useState(false);
+
+  // Automatic non-invasive device detection on website load & user login sync
+  useEffect(() => {
+    let cancelled = false;
+    const sessionKey = 'ludo_royale_visit_tracked';
+
+    detectDeviceInfo()
+      .then((info) => {
+        if (cancelled) return;
+        const alreadyTrackedThisSession = sessionStorage.getItem(sessionKey) === '1';
+        if (!alreadyTrackedThisSession) {
+          sessionStorage.setItem(sessionKey, '1');
+        }
+        const headers = { 'Content-Type': 'application/json' };
+        if (authToken) headers.Authorization = `Bearer ${authToken}`;
+        return fetch('/api/visitors/track', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            ...info,
+            syncOnly: alreadyTrackedThisSession,
+          }),
+        });
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, authToken]);
 
   const navigate = useCallback((nextScreen, opts = {}) => {
     if (nextScreen === 'admin') {

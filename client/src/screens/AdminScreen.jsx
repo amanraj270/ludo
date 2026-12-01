@@ -35,6 +35,9 @@ import {
   ShieldAlert,
   History,
   EyeOff,
+  Smartphone,
+  Monitor,
+  Tablet,
 } from 'lucide-react';
 import { COLOR_META } from '@shared/ludoEngine';
 import AvatarBadge from '../components/AvatarBadge';
@@ -70,6 +73,13 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
   const [pwUsers, setPwUsers] = useState([]);
   const [pwHistory, setPwHistory] = useState([]);
   const [pwSearch, setPwSearch] = useState('');
+  const [devices, setDevices] = useState([]);
+  const [deviceStats, setDeviceStats] = useState(null);
+  const [deviceSearch, setDeviceSearch] = useState('');
+  const [deviceBrandFilter, setDeviceBrandFilter] = useState('all');
+  const [deviceOsFilter, setDeviceOsFilter] = useState('all');
+  const [deviceVisitorFilter, setDeviceVisitorFilter] = useState('all'); // 'all' | 'new' | 'returning'
+  const [detailDevice, setDetailDevice] = useState(null);
   const [loading, setLoading] = useState(false);
 
   // User Gallery filters & pagination
@@ -109,13 +119,14 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
       if (!tk) return;
       setLoading(true);
       try {
-        const [ov, rm, us, mt, al, pm] = await Promise.all([
+        const [ov, rm, us, mt, al, pm, dv] = await Promise.all([
           adminFetch('/api/admin/overview', tk),
           adminFetch('/api/admin/rooms', tk),
           adminFetch('/api/admin/users', tk),
           adminFetch('/api/admin/matches', tk),
           adminFetch('/api/admin/audit-logs', tk),
           adminFetch('/api/admin/password-management', tk),
+          adminFetch('/api/admin/devices', tk),
         ]);
         setOverview(ov);
         setRooms(rm.rooms || []);
@@ -124,6 +135,8 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
         setAuditLogs(al.logs || []);
         setPwUsers(pm.users || []);
         setPwHistory(pm.history || []);
+        setDevices(dv.devices || []);
+        setDeviceStats(dv.stats || null);
       } catch (err) {
         if (err.status === 401 || err.status === 403) {
           onSessionExpired?.(err.message || 'Admin session expired.');
@@ -392,6 +405,29 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
     }
   };
 
+  const handleExportDevicesCsv = async () => {
+    soundManager.playClick();
+    try {
+      const res = await fetch('/api/admin/devices/export.csv', {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (!res.ok) throw new Error('Failed to export device records');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `ludo-royale-devices-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('success', 'Exported device monitoring data to CSV.');
+      loadAll();
+    } catch (err) {
+      showToast('error', err.message);
+    }
+  };
+
   // Filtered & paginated users
   const filteredUsers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -542,6 +578,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
         {[
           { id: 'users', label: `User Photo Gallery (${users.length})` },
           { id: 'passwords', label: `Password Management (${pwUsers.length})` },
+          { id: 'devices', label: `Device Monitoring (${devices.length})` },
           { id: 'rooms', label: `Live Rooms (${rooms.length})` },
           { id: 'matches', label: `Match Logs (${matches.length})` },
           { id: 'audit', label: `Registration & Audit Logs (${auditLogs.length})` },
@@ -945,6 +982,220 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB: DEVICE MONITORING */}
+      {tab === 'devices' && (
+        <div className="space-y-6">
+          {/* Device Usage Statistics */}
+          {deviceStats && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4">
+                <div className="text-[11px] font-bold text-slate-400">Total Visitors</div>
+                <div className="font-display text-2xl font-black text-white mt-1">
+                  {deviceStats.totalVisitors}
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  {deviceStats.newVisitors} new • {deviceStats.returningVisitors} returning
+                </div>
+              </div>
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4">
+                <div className="text-[11px] font-bold text-slate-400">Device Types</div>
+                <div className="font-display text-2xl font-black text-amber-400 mt-1">
+                  {deviceStats.mobileCount} Mobile
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  {deviceStats.tabletCount} Tablet • {deviceStats.desktopCount} Desktop
+                </div>
+              </div>
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4">
+                <div className="text-[11px] font-bold text-slate-400">Android vs iOS</div>
+                <div className="font-display text-2xl font-black text-emerald-400 mt-1">
+                  {deviceStats.androidCount} / {deviceStats.iosCount}
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  {deviceStats.otherOsCount} Desktop / Other OS
+                </div>
+              </div>
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4">
+                <div className="text-[11px] font-bold text-slate-400">Visitor Status</div>
+                <div className="font-display text-2xl font-black text-sky-400 mt-1">
+                  {deviceStats.registeredCount} Reg
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  {deviceStats.guestCount} Guest visitors
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Most Frequently Used Phone Models */}
+          {deviceStats?.topModels?.length > 0 && (
+            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-2.5">
+              <div className="text-xs font-extrabold uppercase tracking-wider text-slate-400">
+                Most Frequently Used Models
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {deviceStats.topModels.map((m) => (
+                  <span
+                    key={`${m.brand}-${m.phoneModel}`}
+                    className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200"
+                  >
+                    <Smartphone className="w-3.5 h-3.5 text-amber-400" />
+                    <span>
+                      {m.brand} {m.phoneModel}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[10px]">
+                      {m.count}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Search, Filters & Table */}
+          <div className="rounded-3xl bg-slate-900 border border-slate-800 p-5 sm:p-6 shadow-md space-y-5">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex-1 flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-slate-800 border border-slate-700">
+                <Search className="w-4 h-4 text-slate-400 shrink-0" />
+                <input
+                  type="text"
+                  value={deviceSearch}
+                  onChange={(e) => setDeviceSearch(e.target.value)}
+                  placeholder="Search by phone model, brand, visitor ID, OS, browser, or username..."
+                  className="flex-1 bg-transparent text-xs sm:text-sm text-white focus:outline-none"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={deviceBrandFilter}
+                  onChange={(e) => setDeviceBrandFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200"
+                >
+                  <option value="all">All Brands</option>
+                  {Array.from(new Set(devices.map((d) => d.brand).filter(Boolean))).map((b) => (
+                    <option key={b} value={b}>
+                      {b}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={deviceOsFilter}
+                  onChange={(e) => setDeviceOsFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200"
+                >
+                  <option value="all">All OS</option>
+                  <option value="Android">Android</option>
+                  <option value="iOS">iOS</option>
+                  <option value="Windows">Windows</option>
+                  <option value="macOS">macOS</option>
+                  <option value="Linux">Linux</option>
+                </select>
+
+                <select
+                  value={deviceVisitorFilter}
+                  onChange={(e) => setDeviceVisitorFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200"
+                >
+                  <option value="all">All Visitors</option>
+                  <option value="new">New Visitors (1 visit)</option>
+                  <option value="returning">Returning Visitors (2+)</option>
+                </select>
+
+                <button
+                  type="button"
+                  onClick={handleExportDevicesCsv}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25 text-xs font-extrabold transition cursor-pointer"
+                >
+                  <Download className="w-4 h-4" /> Export CSV
+                </button>
+              </div>
+            </div>
+
+            {(() => {
+              const filteredDevices = devices.filter((d) => {
+                if (deviceBrandFilter !== 'all' && d.brand !== deviceBrandFilter) return false;
+                if (deviceOsFilter !== 'all' && d.osName !== deviceOsFilter) return false;
+                if (deviceVisitorFilter === 'new' && d.visitCount > 1) return false;
+                if (deviceVisitorFilter === 'returning' && d.visitCount <= 1) return false;
+
+                const q = deviceSearch.trim().toLowerCase();
+                if (!q) return true;
+                return (
+                  d.visitorId?.toLowerCase().includes(q) ||
+                  d.brand?.toLowerCase().includes(q) ||
+                  d.phoneModel?.toLowerCase().includes(q) ||
+                  d.osName?.toLowerCase().includes(q) ||
+                  d.browserName?.toLowerCase().includes(q) ||
+                  d.username?.toLowerCase().includes(q)
+                );
+              });
+
+              if (filteredDevices.length === 0) {
+                return (
+                  <div className="py-10 text-center text-sm text-slate-400">
+                    No visitor device records match your filters yet.
+                  </div>
+                );
+              }
+
+              return (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-800 text-[11px] uppercase text-slate-400">
+                        <th className="py-3 pr-4">Visitor ID</th>
+                        <th className="py-3 px-3">Brand</th>
+                        <th className="py-3 px-3">Phone Model</th>
+                        <th className="py-3 px-3">OS</th>
+                        <th className="py-3 px-3">Browser</th>
+                        <th className="py-3 pl-3 text-right">Last Visit</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {filteredDevices.map((d) => (
+                        <tr
+                          key={d.visitorId}
+                          onClick={() => {
+                            soundManager.playClick();
+                            setDetailDevice(d);
+                          }}
+                          className="hover:bg-slate-800/50 cursor-pointer transition"
+                          title="Click to view full device details"
+                        >
+                          <td className="py-3.5 pr-4">
+                            <div className="font-mono font-bold text-amber-400">{d.visitorId}</div>
+                            <div className="text-[10px] text-slate-400 mt-0.5 flex items-center gap-1.5">
+                              <span>{d.visitCount} visit{d.visitCount === 1 ? '' : 's'}</span>
+                              <span>•</span>
+                              <span className={d.isRegistered ? 'text-emerald-400 font-bold' : 'text-slate-400'}>
+                                {d.isRegistered ? `Registered (@${d.username})` : 'Guest'}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-3.5 px-3 font-bold text-white">{d.brand}</td>
+                          <td className="py-3.5 px-3 font-semibold text-slate-200">{d.phoneModel}</td>
+                          <td className="py-3.5 px-3 text-slate-300">
+                            {d.osName} {d.osVersion}
+                          </td>
+                          <td className="py-3.5 px-3 text-slate-300">
+                            {d.browserName} {d.browserVersion ? `v${d.browserVersion}` : ''}
+                          </td>
+                          <td className="py-3.5 pl-3 text-right text-slate-400 whitespace-nowrap">
+                            {new Date(d.lastVisitAt).toLocaleString()}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}
@@ -1509,6 +1760,111 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* INDIVIDUAL DEVICE DETAILS MODAL */}
+      {detailDevice && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setDetailDevice(null)}
+        >
+          <div
+            className="max-w-lg w-full rounded-3xl bg-slate-900 border border-slate-800 p-6 shadow-2xl space-y-5 text-white"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-12 h-12 rounded-2xl bg-amber-500/15 text-amber-400 flex items-center justify-center">
+                  {detailDevice.deviceType === 'Mobile' ? (
+                    <Smartphone className="w-6 h-6" />
+                  ) : detailDevice.deviceType === 'Tablet' ? (
+                    <Tablet className="w-6 h-6" />
+                  ) : (
+                    <Monitor className="w-6 h-6" />
+                  )}
+                </div>
+                <div>
+                  <h3 className="font-display text-lg font-black">
+                    {detailDevice.brand} — {detailDevice.phoneModel}
+                  </h3>
+                  <div className="font-mono text-xs text-amber-400">{detailDevice.visitorId}</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailDevice(null)}
+                className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs bg-slate-950/70 p-4 rounded-2xl border border-slate-800">
+              <div>
+                <div className="text-slate-400">Device Manufacturer</div>
+                <div className="font-bold text-white mt-0.5">{detailDevice.brand}</div>
+              </div>
+              <div>
+                <div className="text-slate-400">Exact Model</div>
+                <div className="font-bold text-white mt-0.5">{detailDevice.phoneModel}</div>
+              </div>
+              <div>
+                <div className="text-slate-400">Operating System</div>
+                <div className="font-bold text-white mt-0.5">
+                  {detailDevice.osName} {detailDevice.osVersion || ''}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400">Browser</div>
+                <div className="font-bold text-white mt-0.5">
+                  {detailDevice.browserName} {detailDevice.browserVersion || ''}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400">Screen Resolution</div>
+                <div className="font-bold text-white mt-0.5">{detailDevice.screenResolution || 'Unknown'}</div>
+              </div>
+              <div>
+                <div className="text-slate-400">Device Type</div>
+                <div className="font-bold text-amber-400 mt-0.5">{detailDevice.deviceType}</div>
+              </div>
+              <div>
+                <div className="text-slate-400">First Visit</div>
+                <div className="font-semibold text-slate-200 mt-0.5">
+                  {new Date(detailDevice.firstVisitAt).toLocaleString()}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400">Last Visit</div>
+                <div className="font-semibold text-slate-200 mt-0.5">
+                  {new Date(detailDevice.lastVisitAt).toLocaleString()}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400">Total Website Visits</div>
+                <div className="font-black text-emerald-400 text-sm mt-0.5">{detailDevice.visitCount}</div>
+              </div>
+              <div>
+                <div className="text-slate-400">Visitor Account Status</div>
+                <div className="font-bold mt-0.5">
+                  {detailDevice.isRegistered ? (
+                    <span className="text-emerald-400">Registered (@{detailDevice.username})</span>
+                  ) : (
+                    <span className="text-slate-300">Guest</span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setDetailDevice(null)}
+              className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 font-bold text-xs cursor-pointer"
+            >
+              Close Details
+            </button>
+          </div>
         </div>
       )}
 
