@@ -24,6 +24,7 @@ function AppShell() {
 
   const [screen, setScreen] = useState('home');
   const [modeTab, setModeTab] = useState('single');
+  const [authTab, setAuthTab] = useState('login');
   const [inviteCode, setInviteCode] = useState('');
   const [localGameState, setLocalGameState] = useState(null);
   const [localConfig, setLocalConfig] = useState(null);
@@ -32,6 +33,8 @@ function AppShell() {
 
   const navigate = useCallback((nextScreen, opts = {}) => {
     if (opts.tab) setModeTab(opts.tab);
+    if (opts.authTab) setAuthTab(opts.authTab);
+    else if (nextScreen === 'auth') setAuthTab('login');
     if (opts.code) setInviteCode(opts.code);
     setScreen(nextScreen);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -149,7 +152,7 @@ function AppShell() {
         {screen === 'home' && (
           <WelcomeScreen navigate={navigate} onQuickSingle={handleQuickSingle} />
         )}
-        {screen === 'auth' && <AuthScreen navigate={navigate} />}
+        {screen === 'auth' && <AuthScreen initialTab={authTab} navigate={navigate} />}
         {screen === 'modes' && (
           <ModeSelectScreen
             initialTab={modeTab}

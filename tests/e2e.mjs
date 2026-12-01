@@ -48,23 +48,113 @@ async function run() {
     assert.equal(health.ok, true);
     console.log('✓ Server health check passed');
 
-    // 1. Register & Login & Profile & History REST tests
+    // 1. Camera-Based Register & Validation & Photo Security tests
     const uniq = Date.now();
+    // Minimal valid 12-byte JPEG header bytes for server-side magic-byte validation
+    const validJpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+    const validPhotoDataUrl = `data:image/jpeg;base64,${validJpegBytes.toString('base64')}`;
+
+    // Reject missing photo
+    const noPhotoRes = await fetch(`${BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'No Photo User',
+        username: `nophoto_${uniq}`,
+        email: `nophoto_${uniq}@example.com`,
+        mobile: '+919876543210',
+        password: 'password123',
+        confirmPassword: 'password123',
+      }),
+    });
+    assert.equal(noPhotoRes.status, 400);
+
+    // Reject forged non-image bytes pretending to be JPEG
+    const fakePhotoRes = await fetch(`${BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'Fake Photo User',
+        username: `fakephoto_${uniq}`,
+        email: `fakephoto_${uniq}@example.com`,
+        mobile: '+919876543210',
+        password: 'password123',
+        confirmPassword: 'password123',
+        photo: `data:image/jpeg;base64,${Buffer.from('not-an-image-payload').toString('base64')}`,
+      }),
+    });
+    assert.equal(fakePhotoRes.status, 400);
+    console.log('✓ Rejected missing/invalid camera photographs');
+
+    // Valid registration with live camera photo
     const regRes = await fetch(`${BASE}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        fullName: 'Test Champ',
         username: `testuser_${uniq}`,
+        email: `testuser_${uniq}@example.com`,
+        mobile: '+91 9876543210',
         displayName: 'Test Champ',
         password: 'password123',
+        confirmPassword: 'password123',
         avatar: 'dragon',
+        photo: validPhotoDataUrl,
       }),
     });
     assert.equal(regRes.status, 201);
     const regData = await regRes.json();
     assert.ok(regData.token);
-    assert.equal(regData.user.displayName, 'Test Champ');
-    console.log('✓ Auth register passed');
+    assert.equal(regData.user.fullName, 'Test Champ');
+    assert.equal(regData.user.hasPhoto, true);
+    assert.equal(regData.user.status, 'active');
+    console.log('✓ Camera-based registration passed');
+
+    // Prevent duplicate email
+    const dupEmailRes = await fetch(`${BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'Dup User',
+        username: `other_${uniq}`,
+        email: `testuser_${uniq}@example.com`,
+        mobile: '+91 9998887776',
+        password: 'password123',
+        confirmPassword: 'password123',
+        photo: validPhotoDataUrl,
+      }),
+    });
+    assert.equal(dupEmailRes.status, 409);
+
+    // Register second regular user to verify private photo isolation
+    const reg2Res = await fetch(`${BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'Second User',
+        username: `second_${uniq}`,
+        email: `second_${uniq}@example.com`,
+        mobile: '+91 9112233445',
+        password: 'password123',
+        confirmPassword: 'password123',
+        photo: validPhotoDataUrl,
+      }),
+    });
+    assert.equal(reg2Res.status, 201);
+    const reg2Data = await reg2Res.json();
+
+    // Photo access control: unauth=401, other user=403, owner=200
+    const unauthPhoto = await fetch(`${BASE}/api/users/${regData.user.id}/photo`);
+    assert.equal(unauthPhoto.status, 401);
+    const otherUserPhoto = await fetch(`${BASE}/api/users/${regData.user.id}/photo`, {
+      headers: { Authorization: `Bearer ${reg2Data.token}` },
+    });
+    assert.equal(otherUserPhoto.status, 403);
+    const ownerPhoto = await fetch(`${BASE}/api/users/${regData.user.id}/photo`, {
+      headers: { Authorization: `Bearer ${regData.token}` },
+    });
+    assert.equal(ownerPhoto.status, 200);
+    console.log('✓ Private profile photo access control verified');
 
     const loginRes = await fetch(`${BASE}/api/auth/login`, {
       method: 'POST',
@@ -266,6 +356,82 @@ async function run() {
     });
     assert.equal(restorePw.status, 200);
     console.log('✓ Admin password change & verification passed');
+
+    // Admin User Photo Gallery & Controls tests
+    const adminPhotoRes = await fetch(`${BASE}/api/users/${regData.user.id}/photo`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(adminPhotoRes.status, 200);
+    console.log('✓ Admin can view registered user camera photo');
+
+    const overviewRes = await fetch(`${BASE}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    const overviewData = await overviewRes.json();
+    assert.ok(overviewData.totalUsers >= 2);
+    assert.ok(overviewData.registeredToday >= 2);
+    assert.ok(overviewData.registeredThisMonth >= 2);
+    console.log('✓ Admin dashboard KPIs verified');
+
+    // Block user -> login rejected (403) -> Unblock -> login succeeds (200)
+    const blockRes = await fetch(`${BASE}/api/admin/users/${reg2Data.user.id}/status`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${newAuth.token}`,
+      },
+      body: JSON.stringify({ status: 'blocked' }),
+    });
+    assert.equal(blockRes.status, 200);
+
+    const blockedLogin = await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: `second_${uniq}`, password: 'password123' }),
+    });
+    assert.equal(blockedLogin.status, 403);
+
+    const unblockRes = await fetch(`${BASE}/api/admin/users/${reg2Data.user.id}/status`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${newAuth.token}`,
+      },
+      body: JSON.stringify({ status: 'active' }),
+    });
+    assert.equal(unblockRes.status, 200);
+    console.log('✓ Admin block/unblock enforcement verified');
+
+    // CSV Export
+    const csvRes = await fetch(`${BASE}/api/admin/users/export.csv`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(csvRes.status, 200);
+    const csvText = await csvRes.text();
+    assert.ok(csvText.includes(`testuser_${uniq}@example.com`));
+    console.log('✓ Admin CSV export verified');
+
+    // Delete user & confirm stored photo is also deleted (404)
+    const delUserRes = await fetch(`${BASE}/api/admin/users/${reg2Data.user.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(delUserRes.status, 200);
+    const deletedPhotoCheck = await fetch(`${BASE}/api/users/${reg2Data.user.id}/photo`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(deletedPhotoCheck.status, 404);
+    console.log('✓ Admin delete user & photo cleanup verified');
+
+    // Audit Logs
+    const auditRes = await fetch(`${BASE}/api/admin/audit-logs`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    const auditJson = await auditRes.json();
+    assert.ok(auditJson.logs.some((l) => l.action === 'USER_REGISTERED'));
+    assert.ok(auditJson.logs.some((l) => l.action === 'USER_DELETED'));
+    assert.ok(auditJson.logs.some((l) => l.action === 'CSV_EXPORTED'));
+    console.log('✓ Admin audit logs verified');
 
     s1.disconnect();
     s2Re.disconnect();

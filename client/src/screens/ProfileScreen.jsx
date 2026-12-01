@@ -6,7 +6,7 @@ import AvatarBadge from '../components/AvatarBadge';
 import { soundManager } from '../utils/soundManager';
 
 export default function ProfileScreen({ navigate }) {
-  const { activePlayer, isAuthenticated, updateProfile, logout } = useAuth();
+  const { activePlayer, authToken, isAuthenticated, updateProfile, logout } = useAuth();
   const [displayName, setDisplayName] = useState(activePlayer.displayName || '');
   const [avatar, setAvatar] = useState(activePlayer.avatar || 'crown');
   const [savedMsg, setSavedMsg] = useState('');
@@ -40,16 +40,27 @@ export default function ProfileScreen({ navigate }) {
       <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl p-6 sm:p-8 space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-4">
-            <AvatarBadge avatarId={avatar} size="xl" />
+            {isAuthenticated && activePlayer.hasPhoto && authToken ? (
+              <img
+                src={`/api/users/${encodeURIComponent(activePlayer.id)}/photo?token=${encodeURIComponent(authToken)}`}
+                alt={activePlayer.fullName || activePlayer.displayName}
+                className="w-20 h-20 rounded-2xl object-cover shadow-lg ring-2 ring-amber-400/70"
+              />
+            ) : (
+              <AvatarBadge avatarId={avatar} size="xl" />
+            )}
             <div>
               <h1 className="font-display text-2xl sm:text-3xl font-black text-slate-900 dark:text-white">
-                {activePlayer.displayName}
+                {activePlayer.fullName || activePlayer.displayName}
               </h1>
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
                 {isAuthenticated
-                  ? `@${activePlayer.username} • Registered Account`
+                  ? `@${activePlayer.username}${activePlayer.email ? ` • ${activePlayer.email}` : ''}`
                   : 'Guest Profile (Sign in to sync across sessions)'}
               </p>
+              {isAuthenticated && activePlayer.mobile && (
+                <p className="text-xs text-slate-400 mt-0.5">📱 {activePlayer.mobile}</p>
+              )}
             </div>
           </div>
 

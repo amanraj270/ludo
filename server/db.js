@@ -58,7 +58,49 @@ db.exec(`
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS admin_audit_logs (
+    id TEXT PRIMARY KEY,
+    admin_name TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target_type TEXT,
+    target_id TEXT,
+    details TEXT,
+    created_at INTEGER NOT NULL
+  );
 `);
+
+// Safe column migrations for existing databases
+const userColumns = new Set(db.prepare(`PRAGMA table_info(users)`).all().map((c) => c.name));
+const migrations = [
+  ['full_name', `ALTER TABLE users ADD COLUMN full_name TEXT`],
+  ['mobile', `ALTER TABLE users ADD COLUMN mobile TEXT`],
+  ['photo_path', `ALTER TABLE users ADD COLUMN photo_path TEXT`],
+  ['status', `ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`],
+  ['role', `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`],
+];
+for (const [col, sql] of migrations) {
+  if (!userColumns.has(col)) {
+    db.exec(sql);
+  }
+}
+
+export function logAdminAction({ id, adminName = 'AMAN', action, targetType = null, targetId = null, details = '' }) {
+  db.prepare(`
+    INSERT INTO admin_audit_logs (id, admin_name, action, target_type, target_id, details, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(id, adminName, action, targetType, targetId, details, Date.now());
+}
+
+export function getAdminAuditLogs(limit = 100) {
+  return db.prepare(`
+    SELECT id, admin_name AS adminName, action, target_type AS targetType,
+           target_id AS targetId, details, created_at AS createdAt
+    FROM admin_audit_logs
+    ORDER BY created_at DESC
+    LIMIT ?
+  `).all(limit);
+}
 
 export function getAdminConfig(key) {
   const row = db.prepare(`SELECT value FROM admin_config WHERE key = ?`).get(key);
@@ -75,23 +117,86 @@ export function setAdminConfig(key, value) {
   `).run(key, String(value), Date.now());
 }
 
-export function createUser({ id, username, email, displayName, passwordHash, avatar = 'crown' }) {
+export function createUser({
+  id,
+  username,
+  email,
+  fullName,
+  displayName,
+  mobile = null,
+  passwordHash,
+  photoPath = null,
+  avatar = 'crown',
+  status = 'active',
+  role = 'user',
+}) {
   const now = Date.now();
   const stmt = db.prepare(`
-    INSERT INTO users (id, username, email, display_name, password_hash, avatar, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO users (
+      id, username, email, full_name, display_name, mobile,
+      password_hash, photo_path, avatar, status, role, created_at, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
-  stmt.run(id, username.toLowerCase(), email ? email.toLowerCase() : null, displayName, passwordHash, avatar, now, now);
+  stmt.run(
+    id,
+    username.toLowerCase(),
+    email ? email.toLowerCase() : null,
+    fullName || displayName,
+    displayName || fullName,
+    mobile || null,
+    passwordHash,
+    photoPath,
+    avatar,
+    status,
+    role,
+    now,
+    now
+  );
   return getUserById(id);
 }
 
 export function getUserById(id) {
-  return db.prepare(`
-    SELECT id, username, email, display_name AS displayName, avatar,
+  const row = db.prepare(`
+    SELECT id, username, email,
+           COALESCE(full_name, display_name) AS fullName,
+           display_name AS displayName,
+           mobile,
+           photo_path AS photoPath,
+           avatar,
+           COALESCE(status, 'active') AS status,
+           COALESCE(role, 'user') AS role,
            games_played AS gamesPlayed, wins, captures, sixes_rolled AS sixesRolled,
            win_streak AS winStreak, best_streak AS bestStreak, created_at AS createdAt
     FROM users WHERE id = ?
-  `).get(id) || null;
+  `).get(id);
+  if (!row) return null;
+  const hasPhoto = Boolean(row.photoPath);
+  return {
+    id: row.id,
+    username: row.username,
+    email: row.email,
+    fullName: row.fullName,
+    displayName: row.displayName,
+    mobile: row.mobile,
+    hasPhoto,
+    photoUrl: hasPhoto ? `/api/users/${row.id}/photo` : null,
+    avatar: row.avatar,
+    status: row.status,
+    role: row.role,
+    gamesPlayed: row.gamesPlayed,
+    wins: row.wins,
+    captures: row.captures,
+    sixesRolled: row.sixesRolled,
+    winStreak: row.winStreak,
+    bestStreak: row.bestStreak,
+    createdAt: row.createdAt,
+  };
+}
+
+export function getUserPhotoPath(id) {
+  const row = db.prepare(`SELECT photo_path AS photoPath FROM users WHERE id = ?`).get(id);
+  return row ? row.photoPath : null;
 }
 
 export function getUserWithPasswordByIdentifier(identifier) {
@@ -211,19 +316,40 @@ export function deleteSavedRoom(code) {
 }
 
 export function getAllUsersForAdmin() {
-  return db.prepare(`
-    SELECT id, username, email, display_name AS displayName, avatar,
+  const rows = db.prepare(`
+    SELECT id, username, email,
+           COALESCE(full_name, display_name) AS fullName,
+           display_name AS displayName,
+           mobile,
+           photo_path AS photoPath,
+           avatar,
+           COALESCE(status, 'active') AS status,
+           COALESCE(role, 'user') AS role,
            games_played AS gamesPlayed, wins, captures, sixes_rolled AS sixesRolled,
            win_streak AS winStreak, best_streak AS bestStreak,
            created_at AS createdAt, updated_at AS updatedAt
     FROM users
     ORDER BY created_at DESC
   `).all();
+
+  return rows.map((r) => ({
+    ...r,
+    hasPhoto: Boolean(r.photoPath),
+    photoUrl: r.photoPath ? `/api/users/${r.id}/photo` : null,
+  }));
+}
+
+export function setUserStatus(id, status) {
+  const clean = status === 'blocked' ? 'blocked' : 'active';
+  db.prepare(`UPDATE users SET status = ?, updated_at = ? WHERE id = ?`).run(clean, Date.now(), id);
+  return getUserById(id);
 }
 
 export function deleteUserById(id) {
+  const existing = db.prepare(`SELECT photo_path AS photoPath FROM users WHERE id = ?`).get(id);
+  if (!existing) return { deleted: false, photoPath: null };
   const res = db.prepare(`DELETE FROM users WHERE id = ?`).run(id);
-  return res.changes > 0;
+  return { deleted: res.changes > 0, photoPath: existing.photoPath || null };
 }
 
 export function resetUserStatsById(id) {
@@ -261,12 +387,20 @@ export function deleteMatchById(id) {
 }
 
 export function getAdminOverviewStats() {
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+
   const userAgg = db.prepare(`
     SELECT COUNT(*) AS totalUsers,
+           SUM(CASE WHEN COALESCE(status, 'active') = 'active' THEN 1 ELSE 0 END) AS activeUsers,
+           SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END) AS blockedUsers,
+           SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS registeredToday,
+           SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS registeredThisMonth,
            COALESCE(SUM(captures), 0) AS totalUserCaptures,
            COALESCE(SUM(sixes_rolled), 0) AS totalUserSixes
     FROM users
-  `).get();
+  `).get(startOfToday, startOfMonth);
 
   const matchAgg = db.prepare(`
     SELECT COUNT(*) AS totalMatches,
@@ -278,6 +412,10 @@ export function getAdminOverviewStats() {
 
   return {
     totalUsers: userAgg?.totalUsers || 0,
+    activeUsers: userAgg?.activeUsers || 0,
+    blockedUsers: userAgg?.blockedUsers || 0,
+    registeredToday: userAgg?.registeredToday || 0,
+    registeredThisMonth: userAgg?.registeredThisMonth || 0,
     totalMatches: matchAgg?.totalMatches || 0,
     singleMatches: matchAgg?.singleMatches || 0,
     localMatches: matchAgg?.localMatches || 0,

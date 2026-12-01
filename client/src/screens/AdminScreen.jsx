@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ShieldCheck,
   Users,
@@ -18,12 +18,24 @@ import {
   AlertCircle,
   CheckCircle2,
   KeyRound,
+  Download,
+  Ban,
+  UserCheck,
+  Eye,
+  Maximize2,
+  X,
+  Calendar,
+  FileText,
+  ChevronLeft,
+  ChevronRight,
+  UserPlus,
 } from 'lucide-react';
 import { COLOR_META } from '@shared/ludoEngine';
 import AvatarBadge from '../components/AvatarBadge';
 import { soundManager } from '../utils/soundManager';
 
 const ADMIN_TOKEN_KEY = 'ludo_royale_admin_token';
+const PAGE_SIZE = 8;
 
 async function adminFetch(path, token, options = {}) {
   const res = await fetch(path, {
@@ -50,13 +62,26 @@ export default function AdminScreen() {
   const [authError, setAuthError] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
 
-  const [tab, setTab] = useState('rooms'); // 'rooms' | 'users' | 'matches' | 'system'
+  const [tab, setTab] = useState('users'); // 'users' | 'rooms' | 'matches' | 'audit' | 'system'
   const [overview, setOverview] = useState(null);
   const [rooms, setRooms] = useState([]);
   const [users, setUsers] = useState([]);
   const [matches, setMatches] = useState([]);
+  const [auditLogs, setAuditLogs] = useState([]);
   const [loading, setLoading] = useState(false);
+
+  // User Gallery filters & pagination
   const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'active' | 'blocked'
+  const [dateFilter, setDateFilter] = useState('all'); // 'all' | 'today' | 'week' | 'month'
+  const [page, setPage] = useState(1);
+
+  // Modals
+  const [lightboxUser, setLightboxUser] = useState(null);
+  const [detailUser, setDetailUser] = useState(null);
+  const [confirmDeleteUser, setConfirmDeleteUser] = useState(null);
+
+  // Announcements & Password Change
   const [globalText, setGlobalText] = useState('');
   const [roomMsgMap, setRoomMsgMap] = useState({});
   const [toast, setToast] = useState(null);
@@ -67,41 +92,50 @@ export default function AdminScreen() {
 
   const showToast = (type, text) => {
     setToast({ type, text });
-    setTimeout(() => setToast(null), 3200);
+    setTimeout(() => setToast(null), 3500);
   };
 
-  const loadAll = useCallback(async (tokenOverride) => {
-    const tk = tokenOverride ?? adminToken;
-    if (!tk) return;
-    setLoading(true);
-    try {
-      const [ov, rm, us, mt] = await Promise.all([
-        adminFetch('/api/admin/overview', tk),
-        adminFetch('/api/admin/rooms', tk),
-        adminFetch('/api/admin/users', tk),
-        adminFetch('/api/admin/matches', tk),
-      ]);
-      setOverview(ov);
-      setRooms(rm.rooms || []);
-      setUsers(us.users || []);
-      setMatches(mt.matches || []);
-    } catch (err) {
-      if (err.status === 401 || err.status === 403) {
-        localStorage.removeItem(ADMIN_TOKEN_KEY);
-        setAdminToken('');
-      } else {
-        showToast('error', err.message || 'Failed to load admin data');
+  const loadAll = useCallback(
+    async (tokenOverride) => {
+      const tk = tokenOverride ?? adminToken;
+      if (!tk) return;
+      setLoading(true);
+      try {
+        const [ov, rm, us, mt, al] = await Promise.all([
+          adminFetch('/api/admin/overview', tk),
+          adminFetch('/api/admin/rooms', tk),
+          adminFetch('/api/admin/users', tk),
+          adminFetch('/api/admin/matches', tk),
+          adminFetch('/api/admin/audit-logs', tk),
+        ]);
+        setOverview(ov);
+        setRooms(rm.rooms || []);
+        setUsers(us.users || []);
+        setMatches(mt.matches || []);
+        setAuditLogs(al.logs || []);
+      } catch (err) {
+        if (err.status === 401 || err.status === 403) {
+          localStorage.removeItem(ADMIN_TOKEN_KEY);
+          setAdminToken('');
+        } else {
+          showToast('error', err.message || 'Failed to load admin data');
+        }
+      } finally {
+        setLoading(false);
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [adminToken]);
+    },
+    [adminToken]
+  );
 
   useEffect(() => {
     if (adminToken) {
       loadAll();
     }
   }, [adminToken, loadAll]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [searchQuery, statusFilter, dateFilter]);
 
   const handleAdminLogin = async (e) => {
     e.preventDefault();
@@ -142,6 +176,7 @@ export default function AdminScreen() {
       });
       setGlobalText('');
       showToast('success', 'Global announcement sent to all online players!');
+      loadAll();
     } catch (err) {
       showToast('error', err.message);
     }
@@ -176,26 +211,71 @@ export default function AdminScreen() {
     }
   };
 
-  const handleResetUserStats = async (id, name) => {
+  const handleToggleUserStatus = async (userObj) => {
     soundManager.playClick();
+    const nextStatus = userObj.status === 'blocked' ? 'active' : 'blocked';
     try {
-      await adminFetch(`/api/admin/users/${encodeURIComponent(id)}/reset-stats`, adminToken, {
+      const res = await adminFetch(`/api/admin/users/${encodeURIComponent(userObj.id)}/status`, adminToken, {
         method: 'POST',
+        body: JSON.stringify({ status: nextStatus }),
       });
-      showToast('success', `Reset stats for ${name}`);
+      showToast('success', `${userObj.fullName || userObj.displayName} is now ${nextStatus}.`);
+      if (detailUser?.id === userObj.id) setDetailUser(res.user);
       loadAll();
     } catch (err) {
       showToast('error', err.message);
     }
   };
 
-  const handleDeleteUser = async (id, name) => {
+  const handleResetUserStats = async (id, name) => {
     soundManager.playClick();
     try {
-      await adminFetch(`/api/admin/users/${encodeURIComponent(id)}`, adminToken, {
+      const res = await adminFetch(`/api/admin/users/${encodeURIComponent(id)}/reset-stats`, adminToken, {
+        method: 'POST',
+      });
+      showToast('success', `Reset stats for ${name}`);
+      if (detailUser?.id === id) setDetailUser(res.user);
+      loadAll();
+    } catch (err) {
+      showToast('error', err.message);
+    }
+  };
+
+  const handleDeleteUserConfirmed = async () => {
+    if (!confirmDeleteUser) return;
+    soundManager.playClick();
+    const target = confirmDeleteUser;
+    try {
+      await adminFetch(`/api/admin/users/${encodeURIComponent(target.id)}`, adminToken, {
         method: 'DELETE',
       });
-      showToast('success', `Deleted player ${name}`);
+      setConfirmDeleteUser(null);
+      if (detailUser?.id === target.id) setDetailUser(null);
+      if (lightboxUser?.id === target.id) setLightboxUser(null);
+      showToast('success', `Deleted ${target.fullName || target.displayName} and their profile photo.`);
+      loadAll();
+    } catch (err) {
+      showToast('error', err.message);
+    }
+  };
+
+  const handleExportCsv = async () => {
+    soundManager.playClick();
+    try {
+      const res = await fetch('/api/admin/users/export.csv', {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (!res.ok) throw new Error('Failed to export CSV');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `ludo-royale-users-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('success', 'Exported registered users to CSV.');
       loadAll();
     } catch (err) {
       showToast('error', err.message);
@@ -236,6 +316,7 @@ export default function AdminScreen() {
       setNewPassword('');
       setConfirmPassword('');
       showToast('success', 'Admin password updated successfully!');
+      loadAll();
     } catch (err) {
       showToast('error', err.message || 'Could not update password');
     } finally {
@@ -243,7 +324,42 @@ export default function AdminScreen() {
     }
   };
 
-  // --- Admin Login Gate ---
+  const getUserPhotoSrc = (u) => {
+    if (!u?.hasPhoto || !adminToken) return null;
+    return `/api/users/${encodeURIComponent(u.id)}/photo?token=${encodeURIComponent(adminToken)}`;
+  };
+
+  // Filtered & paginated users
+  const filteredUsers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfWeek = startOfToday - 6 * 24 * 60 * 60 * 1000;
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+
+    return users.filter((u) => {
+      if (statusFilter !== 'all' && u.status !== statusFilter) return false;
+      if (dateFilter === 'today' && u.createdAt < startOfToday) return false;
+      if (dateFilter === 'week' && u.createdAt < startOfWeek) return false;
+      if (dateFilter === 'month' && u.createdAt < startOfMonth) return false;
+
+      if (!q) return true;
+      return (
+        u.username?.toLowerCase().includes(q) ||
+        u.fullName?.toLowerCase().includes(q) ||
+        u.displayName?.toLowerCase().includes(q) ||
+        u.email?.toLowerCase().includes(q) ||
+        u.mobile?.toLowerCase().includes(q) ||
+        u.id?.toLowerCase().includes(q)
+      );
+    });
+  }, [users, searchQuery, statusFilter, dateFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredUsers.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pagedUsers = filteredUsers.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+
+  // --- Separate Admin Login Gate ---
   if (!adminToken) {
     return (
       <div className="max-w-md mx-auto px-4 py-12">
@@ -253,13 +369,13 @@ export default function AdminScreen() {
               <ShieldCheck className="w-8 h-8 text-slate-950" />
             </div>
             <div className="text-xs font-extrabold uppercase tracking-widest text-amber-500">
-              Restricted Access
+              Authorized Access Only
             </div>
             <h1 className="font-display text-2xl font-black text-slate-900 dark:text-white">
               Admin Portal — AMAN
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Monitor live rooms, manage player accounts, inspect match logs, and send server broadcasts.
+              Sign in with your administrator credentials to manage registered users, profile photos, and live matches.
             </p>
           </div>
 
@@ -311,16 +427,6 @@ export default function AdminScreen() {
     );
   }
 
-  const filteredUsers = users.filter((u) => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      u.username.toLowerCase().includes(q) ||
-      u.displayName.toLowerCase().includes(q) ||
-      (u.email && u.email.toLowerCase().includes(q))
-    );
-  });
-
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
       {/* Admin Header Banner */}
@@ -356,7 +462,7 @@ export default function AdminScreen() {
             }}
             className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold transition cursor-pointer"
           >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} /> Refresh Data
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} /> Refresh
           </button>
           <button
             onClick={handleLogout}
@@ -380,29 +486,31 @@ export default function AdminScreen() {
         </div>
       )}
 
-      {/* KPI Metrics */}
+      {/* User Management & Live Telemetry Dashboard KPIs */}
       {overview && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
           {[
-            { icon: Users, label: 'Registered Players', val: overview.totalUsers, sub: `${overview.connectedSockets} active socket(s)`, color: 'text-sky-500' },
-            { icon: Radio, label: 'Live Online Rooms', val: overview.activeRoomsCount, sub: `${overview.playingRoomsCount} playing • ${overview.waitingRoomsCount} waiting`, color: 'text-emerald-500' },
-            { icon: Trophy, label: 'Total Matches', val: overview.totalMatches, sub: `${overview.onlineMatches} online • ${overview.singleMatches} AI • ${overview.localMatches} local`, color: 'text-amber-500' },
-            { icon: Server, label: 'Server Uptime', val: `${Math.floor(overview.uptimeSeconds / 60)}m ${overview.uptimeSeconds % 60}s`, sub: `Admin: ${overview.adminName}`, color: 'text-purple-500' },
+            { icon: Users, label: 'Total Users', val: overview.totalUsers, sub: `${overview.blockedUsers} blocked`, color: 'text-sky-500' },
+            { icon: UserCheck, label: 'Active Users', val: overview.activeUsers, sub: 'Verified accounts', color: 'text-emerald-500' },
+            { icon: Radio, label: 'Online Now', val: overview.onlineUsersCount, sub: `${overview.activeRoomsCount} active rooms`, color: 'text-indigo-500' },
+            { icon: UserPlus, label: 'Registered Today', val: overview.registeredToday, sub: 'Last 24h', color: 'text-amber-500' },
+            { icon: Calendar, label: 'This Month', val: overview.registeredThisMonth, sub: 'Monthly signups', color: 'text-orange-500' },
+            { icon: Trophy, label: 'Total Matches', val: overview.totalMatches, sub: `${overview.onlineMatches} online`, color: 'text-purple-500' },
           ].map((k) => {
             const Icon = k.icon;
             return (
               <div
                 key={k.label}
-                className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-sm"
+                className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 shadow-sm"
               >
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-bold text-slate-500 dark:text-slate-400">{k.label}</span>
-                  <Icon className={`w-5 h-5 ${k.color}`} />
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">{k.label}</span>
+                  <Icon className={`w-4 h-4 ${k.color}`} />
                 </div>
                 <div className="font-display text-2xl font-black text-slate-900 dark:text-white">
                   {k.val}
                 </div>
-                <div className="text-[11px] text-slate-400 mt-1">{k.sub}</div>
+                <div className="text-[11px] text-slate-400 mt-0.5 truncate">{k.sub}</div>
               </div>
             );
           })}
@@ -437,9 +545,10 @@ export default function AdminScreen() {
       {/* Navigation Tabs */}
       <div className="flex flex-wrap gap-2 p-1.5 rounded-2xl bg-slate-200/70 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
         {[
+          { id: 'users', label: `User Photo Gallery (${users.length})` },
           { id: 'rooms', label: `Live Rooms (${rooms.length})` },
-          { id: 'users', label: `Players (${users.length})` },
           { id: 'matches', label: `Match Logs (${matches.length})` },
+          { id: 'audit', label: `Registration & Audit Logs (${auditLogs.length})` },
           { id: 'system', label: 'System & Security' },
         ].map((t) => (
           <button
@@ -459,7 +568,205 @@ export default function AdminScreen() {
         ))}
       </div>
 
-      {/* TAB 1: LIVE ROOMS */}
+      {/* TAB 1: REGISTERED USERS PHOTO GALLERY */}
+      {tab === 'users' && (
+        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 shadow-md space-y-5">
+          {/* Search, Filters & CSV Export */}
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex-1 flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+              <Search className="w-4 h-4 text-slate-400 shrink-0" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search by full name, username, email, mobile, or user ID..."
+                className="flex-1 bg-transparent text-sm text-slate-900 dark:text-white focus:outline-none"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200"
+              >
+                <option value="all">All Status</option>
+                <option value="active">Active Only</option>
+                <option value="blocked">Blocked Only</option>
+              </select>
+
+              <select
+                value={dateFilter}
+                onChange={(e) => setDateFilter(e.target.value)}
+                className="px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200"
+              >
+                <option value="all">All Dates</option>
+                <option value="today">Registered Today</option>
+                <option value="week">Last 7 Days</option>
+                <option value="month">This Month</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/25 text-xs font-extrabold transition cursor-pointer"
+              >
+                <Download className="w-4 h-4" /> Export CSV
+              </button>
+            </div>
+          </div>
+
+          {/* Photo Grid */}
+          {pagedUsers.length === 0 ? (
+            <div className="py-12 text-center text-sm text-slate-400">
+              No registered users match the current search or filters.
+            </div>
+          ) : (
+            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {pagedUsers.map((u) => {
+                const photoSrc = getUserPhotoSrc(u);
+                const isBlocked = u.status === 'blocked';
+                return (
+                  <div
+                    key={u.id}
+                    className={`rounded-2xl border overflow-hidden flex flex-col transition shadow-sm hover:shadow-lg ${
+                      isBlocked
+                        ? 'bg-rose-500/5 border-rose-500/30'
+                        : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {/* User Photograph */}
+                    <div className="relative aspect-[4/3] bg-slate-900 overflow-hidden group">
+                      {photoSrc ? (
+                        <img
+                          src={photoSrc}
+                          alt={u.fullName || u.displayName}
+                          onClick={() => setLightboxUser(u)}
+                          className="w-full h-full object-cover cursor-pointer group-hover:scale-105 transition-transform duration-300"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-slate-400">
+                          <AvatarBadge avatarId={u.avatar} size="lg" />
+                          <span className="text-[11px]">No camera photo</span>
+                        </div>
+                      )}
+
+                      {photoSrc && (
+                        <button
+                          type="button"
+                          onClick={() => setLightboxUser(u)}
+                          className="absolute bottom-2 right-2 p-1.5 rounded-lg bg-black/60 text-white opacity-90 hover:bg-black/80 transition cursor-pointer"
+                          title="View full-size photo"
+                        >
+                          <Maximize2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+
+                      <span
+                        className={`absolute top-2 left-2 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase shadow ${
+                          isBlocked
+                            ? 'bg-rose-500 text-white'
+                            : 'bg-emerald-500 text-slate-950'
+                        }`}
+                      >
+                        {isBlocked ? 'Blocked' : 'Active'}
+                      </span>
+                    </div>
+
+                    {/* User Info */}
+                    <div className="p-4 space-y-2 flex-1 flex flex-col justify-between">
+                      <div className="space-y-1">
+                        <div className="font-display font-bold text-base text-slate-900 dark:text-white truncate">
+                          {u.fullName || u.displayName}
+                        </div>
+                        <div className="text-xs font-semibold text-amber-500 truncate">
+                          @{u.username}
+                        </div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                          ✉️ {u.email || 'No email'}
+                        </div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                          📱 {u.mobile || 'No mobile'}
+                        </div>
+                        <div className="text-[11px] text-slate-400 pt-1">
+                          🕒 {new Date(u.createdAt).toLocaleString()}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-400 truncate" title={u.id}>
+                          ID: {u.id}
+                        </div>
+                      </div>
+
+                      {/* Card Controls */}
+                      <div className="pt-3 border-t border-slate-200 dark:border-slate-700 flex items-center justify-between gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setDetailUser(u)}
+                          className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 rounded-lg bg-slate-200/80 dark:bg-slate-700 text-slate-800 dark:text-slate-100 text-[11px] font-bold hover:bg-slate-300 dark:hover:bg-slate-600 transition cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" /> Profile
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleUserStatus(u)}
+                          className={`p-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                            isBlocked
+                              ? 'bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25'
+                              : 'bg-amber-500/15 text-amber-500 hover:bg-amber-500/25'
+                          }`}
+                          title={isBlocked ? 'Unblock account' : 'Block account'}
+                        >
+                          {isBlocked ? <UserCheck className="w-4 h-4" /> : <Ban className="w-4 h-4" />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteUser(u)}
+                          className="p-1.5 rounded-lg bg-rose-500/10 text-rose-500 hover:bg-rose-500/20 transition cursor-pointer"
+                          title="Delete account and photo"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Pagination */}
+          {filteredUsers.length > PAGE_SIZE && (
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <span className="text-slate-500 dark:text-slate-400 font-semibold">
+                Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, filteredUsers.length)} of{' '}
+                {filteredUsers.length} users
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safePage <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="p-2 rounded-xl bg-slate-100 dark:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <span className="px-3 font-bold">
+                  Page {safePage} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  className="p-2 rounded-xl bg-slate-100 dark:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 2: LIVE ROOMS */}
       {tab === 'rooms' && (
         <div className="space-y-4">
           {rooms.length === 0 ? (
@@ -476,9 +783,7 @@ export default function AdminScreen() {
                   <div className="flex items-start justify-between gap-3">
                     <div>
                       <div className="flex items-center gap-2">
-                        <span className="font-mono font-black text-amber-500 text-base">
-                          {r.code}
-                        </span>
+                        <span className="font-mono font-black text-amber-500 text-base">{r.code}</span>
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
                           {r.isPrivate ? <Lock className="w-3 h-3" /> : <Globe className="w-3 h-3" />}
                           {r.isPrivate ? 'Private' : 'Public'}
@@ -555,78 +860,6 @@ export default function AdminScreen() {
         </div>
       )}
 
-      {/* TAB 2: REGISTERED PLAYERS */}
-      {tab === 'users' && (
-        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 shadow-md space-y-4">
-          <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800">
-            <Search className="w-4 h-4 text-slate-400" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search players by username, display name, or email..."
-              className="flex-1 bg-transparent text-sm text-slate-900 dark:text-white focus:outline-none"
-            />
-          </div>
-
-          {filteredUsers.length === 0 ? (
-            <div className="py-10 text-center text-sm text-slate-400">No matching players found.</div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 text-xs uppercase text-slate-400">
-                    <th className="py-3 pr-4">Player</th>
-                    <th className="py-3 px-3">Matches</th>
-                    <th className="py-3 px-3">Wins</th>
-                    <th className="py-3 px-3">Captures</th>
-                    <th className="py-3 px-3">Sixes</th>
-                    <th className="py-3 pl-3 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
-                  {filteredUsers.map((u) => (
-                    <tr key={u.id}>
-                      <td className="py-3 pr-4">
-                        <div className="flex items-center gap-3">
-                          <AvatarBadge avatarId={u.avatar} size="sm" />
-                          <div>
-                            <div className="font-bold text-slate-900 dark:text-white">{u.displayName}</div>
-                            <div className="text-xs text-slate-400">@{u.username}</div>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 font-semibold">{u.gamesPlayed}</td>
-                      <td className="py-3 px-3 font-bold text-amber-500">{u.wins}</td>
-                      <td className="py-3 px-3">{u.captures}</td>
-                      <td className="py-3 px-3">{u.sixesRolled}</td>
-                      <td className="py-3 pl-3 text-right">
-                        <div className="inline-flex items-center gap-2">
-                          <button
-                            onClick={() => handleResetUserStats(u.id, u.displayName)}
-                            className="p-2 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-amber-500 transition cursor-pointer"
-                            title="Reset player stats"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            onClick={() => handleDeleteUser(u.id, u.displayName)}
-                            className="p-2 rounded-lg bg-rose-500/10 text-rose-500 hover:bg-rose-500/20 transition cursor-pointer"
-                            title="Delete user"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
-
       {/* TAB 3: MATCH LOGS */}
       {tab === 'matches' && (
         <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 shadow-md space-y-3">
@@ -666,7 +899,44 @@ export default function AdminScreen() {
         </div>
       )}
 
-      {/* TAB 4: SYSTEM & SECURITY */}
+      {/* TAB 4: REGISTRATION HISTORY & AUDIT LOGS */}
+      {tab === 'audit' && (
+        <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 shadow-md space-y-3">
+          <div className="flex items-center gap-2 font-display font-extrabold text-base text-slate-900 dark:text-white mb-2">
+            <FileText className="w-5 h-5 text-amber-500" />
+            <span>Registration History & Security Audit Trail</span>
+          </div>
+          {auditLogs.length === 0 ? (
+            <div className="py-10 text-center text-sm text-slate-400">No audit entries recorded yet.</div>
+          ) : (
+            <div className="space-y-2 max-h-[520px] overflow-y-auto pr-1">
+              {auditLogs.map((log) => (
+                <div
+                  key={log.id}
+                  className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <span className="px-2 py-0.5 rounded-md font-mono font-extrabold text-[10px] bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                        {log.action}
+                      </span>
+                      <span className="font-bold text-slate-700 dark:text-slate-200">
+                        by {log.adminName}
+                      </span>
+                    </div>
+                    <div className="text-slate-600 dark:text-slate-300">{log.details}</div>
+                  </div>
+                  <span className="text-[11px] text-slate-400">
+                    {new Date(log.createdAt).toLocaleString()}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 5: SYSTEM & SECURITY */}
       {tab === 'system' && overview && (
         <div className="grid lg:grid-cols-12 gap-5">
           <div className="lg:col-span-7 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-md grid sm:grid-cols-2 gap-5 text-sm">
@@ -678,19 +948,20 @@ export default function AdminScreen() {
                 <div>• Lead Admin: <strong className="text-amber-500">{overview.adminName}</strong></div>
                 <div>• Dice RNG: Authoritative <code className="font-mono">crypto.randomInt(1, 7)</code></div>
                 <div>• Database Engine: Built-in <code className="font-mono">node:sqlite</code> (WAL enabled)</div>
-                <div>• Transport: Socket.IO WebSocket + HTTP Polling fallback</div>
-                <div>• Room Snapshot Recovery: Automatic on server restart</div>
+                <div>• Photo Storage: Private <code className="font-mono">data/uploads/users/</code></div>
+                <div>• Transport: Socket.IO WebSocket + HTTP Polling</div>
               </div>
             </div>
             <div className="space-y-2">
               <h3 className="font-display font-extrabold text-base text-slate-900 dark:text-white">
-                Aggregate Gameplay Telemetry
+                Security & Telemetry
               </h3>
               <div className="space-y-1.5 text-slate-600 dark:text-slate-300 text-xs">
                 <div>• Total User Captures: <strong>{overview.totalUserCaptures}</strong></div>
                 <div>• Total User Sixes Rolled: <strong>{overview.totalUserSixes}</strong></div>
                 <div>• Active WebSocket Clients: <strong>{overview.connectedSockets}</strong></div>
-                <div>• Security: HMAC-SHA256 JWT + Scrypt Password Hashing</div>
+                <div>• Photo Access: Role-gated (Owner or Admin only)</div>
+                <div>• Password Hashing: Scrypt + HMAC-SHA256 JWT</div>
               </div>
             </div>
           </div>
@@ -765,6 +1036,182 @@ export default function AdminScreen() {
               {pwBusy ? 'Updating Password...' : 'Update Admin Password'}
             </button>
           </form>
+        </div>
+      )}
+
+      {/* FULL-SIZE PHOTO LIGHTBOX MODAL */}
+      {lightboxUser && (
+        <div
+          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setLightboxUser(null)}
+        >
+          <div
+            className="max-w-lg w-full rounded-3xl bg-slate-900 border border-white/15 overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/10 text-white">
+              <div>
+                <div className="font-display font-bold">{lightboxUser.fullName || lightboxUser.displayName}</div>
+                <div className="text-xs text-slate-400">@{lightboxUser.username} • {lightboxUser.email}</div>
+              </div>
+              <button
+                onClick={() => setLightboxUser(null)}
+                className="p-2 rounded-xl bg-white/10 hover:bg-white/20 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="bg-black flex items-center justify-center max-h-[75vh]">
+              <img
+                src={getUserPhotoSrc(lightboxUser)}
+                alt={lightboxUser.fullName || lightboxUser.displayName}
+                className="max-h-[70vh] w-auto object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* INDIVIDUAL USER PROFILE DETAIL MODAL */}
+      {detailUser && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setDetailUser(null)}
+        >
+          <div
+            className="max-w-lg w-full rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-2xl space-y-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-center gap-4">
+                {getUserPhotoSrc(detailUser) ? (
+                  <img
+                    src={getUserPhotoSrc(detailUser)}
+                    alt={detailUser.fullName}
+                    onClick={() => setLightboxUser(detailUser)}
+                    className="w-20 h-20 rounded-2xl object-cover ring-2 ring-amber-400 cursor-pointer"
+                  />
+                ) : (
+                  <AvatarBadge avatarId={detailUser.avatar} size="xl" />
+                )}
+                <div>
+                  <h3 className="font-display text-xl font-black text-slate-900 dark:text-white">
+                    {detailUser.fullName || detailUser.displayName}
+                  </h3>
+                  <div className="text-xs font-bold text-amber-500">@{detailUser.username}</div>
+                  <span
+                    className={`inline-block mt-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${
+                      detailUser.status === 'blocked'
+                        ? 'bg-rose-500/15 text-rose-500'
+                        : 'bg-emerald-500/15 text-emerald-500'
+                    }`}
+                  >
+                    {detailUser.status} • Role: {detailUser.role}
+                  </span>
+                </div>
+              </div>
+              <button
+                onClick={() => setDetailUser(null)}
+                className="p-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs bg-slate-50 dark:bg-slate-800/60 p-4 rounded-2xl border border-slate-200 dark:border-slate-800">
+              <div>
+                <div className="text-slate-400 font-semibold">Email</div>
+                <div className="font-bold text-slate-800 dark:text-slate-100 break-all">{detailUser.email || '—'}</div>
+              </div>
+              <div>
+                <div className="text-slate-400 font-semibold">Mobile</div>
+                <div className="font-bold text-slate-800 dark:text-slate-100">{detailUser.mobile || '—'}</div>
+              </div>
+              <div>
+                <div className="text-slate-400 font-semibold">Registered</div>
+                <div className="font-bold text-slate-800 dark:text-slate-100">
+                  {new Date(detailUser.createdAt).toLocaleString()}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400 font-semibold">User ID</div>
+                <div className="font-mono text-[11px] text-slate-600 dark:text-slate-300 break-all">{detailUser.id}</div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-4 gap-2 text-center">
+              {[
+                { label: 'Games', val: detailUser.gamesPlayed },
+                { label: 'Wins', val: detailUser.wins },
+                { label: 'Captures', val: detailUser.captures },
+                { label: 'Sixes', val: detailUser.sixesRolled },
+              ].map((s) => (
+                <div key={s.label} className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800">
+                  <div className="font-display font-black text-base text-amber-500">{s.val}</div>
+                  <div className="text-[11px] text-slate-500">{s.label}</div>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => handleToggleUserStatus(detailUser)}
+                className={`flex-1 py-2.5 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer ${
+                  detailUser.status === 'blocked'
+                    ? 'bg-emerald-500 text-slate-950'
+                    : 'bg-amber-500 text-slate-950'
+                }`}
+              >
+                {detailUser.status === 'blocked' ? <UserCheck className="w-4 h-4" /> : <Ban className="w-4 h-4" />}
+                {detailUser.status === 'blocked' ? 'Unblock User' : 'Block User'}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleResetUserStats(detailUser.id, detailUser.fullName)}
+                className="px-4 py-2.5 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" /> Reset Stats
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteUser(detailUser)}
+                className="px-4 py-2.5 rounded-xl bg-rose-500 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DELETE USER CONFIRMATION MODAL */}
+      {confirmDeleteUser && (
+        <div className="fixed inset-0 z-[60] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="max-w-sm w-full rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-2xl space-y-4">
+            <h3 className="font-display text-lg font-black text-rose-500">
+              Delete User & Profile Photo?
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              This will permanently remove <strong>{confirmDeleteUser.fullName || confirmDeleteUser.displayName}</strong> (@{confirmDeleteUser.username}) and delete their stored camera photograph from the server.
+            </p>
+            <div className="flex gap-3">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteUser(null)}
+                className="flex-1 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 font-bold text-xs cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleDeleteUserConfirmed}
+                className="flex-1 py-2.5 rounded-xl bg-rose-500 text-white font-bold text-xs hover:bg-rose-600 cursor-pointer"
+              >
+                Delete Permanently
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

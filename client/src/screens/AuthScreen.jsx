@@ -1,64 +1,147 @@
-import React, { useState } from 'react';
-import { LogIn, UserPlus, AlertCircle, Sparkles } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { LogIn, UserPlus, AlertCircle, Sparkles, Camera } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { AVATARS } from '../utils/avatars';
+import CameraCapture from '../components/CameraCapture';
 import { soundManager } from '../utils/soundManager';
 
-export default function AuthScreen({ navigate }) {
+export default function AuthScreen({ initialTab = 'login', navigate }) {
   const { login, register } = useAuth();
-  const [tab, setTab] = useState('login'); // 'login' | 'register'
+  const [tab, setTab] = useState(initialTab); // 'login' | 'register'
+
+  // Login fields
   const [identifier, setIdentifier] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+
+  // Registration fields
+  const [fullName, setFullName] = useState('');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
-  const [displayName, setDisplayName] = useState('');
+  const [mobile, setMobile] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [avatar, setAvatar] = useState('crown');
+  const [confirmedPhoto, setConfirmedPhoto] = useState('');
+  const [cameraTriggerKey, setCameraTriggerKey] = useState(0);
+
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setTab(initialTab);
+    if (initialTab === 'register') {
+      setConfirmedPhoto('');
+      setCameraTriggerKey((k) => k + 1);
+    }
+  }, [initialTab]);
+
+  const switchTab = (nextTab) => {
+    soundManager.playClick();
+    setError('');
+    setTab(nextTab);
+    if (nextTab === 'register') {
+      setConfirmedPhoto('');
+      setCameraTriggerKey((k) => k + 1);
+    }
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
+
+    if (tab === 'login') {
+      setBusy(true);
+      soundManager.playClick();
+      try {
+        await login(identifier, loginPassword);
+        navigate('home');
+      } catch (err) {
+        setError(err.message || 'Sign in failed.');
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    // Registration validation
+    const cleanFullName = fullName.trim();
+    const cleanUser = username.trim().toLowerCase();
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanMobile = mobile.trim();
+
+    if (cleanFullName.length < 2) {
+      setError('Full name must be at least 2 characters.');
+      return;
+    }
+    if (!/^[a-z0-9_]{3,24}$/.test(cleanUser)) {
+      setError('Username must be 3–24 characters using letters, numbers, or underscores.');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('Please enter a valid email address.');
+      return;
+    }
+    if (!/^\+?[0-9\s-]{7,18}$/.test(cleanMobile)) {
+      setError('Please enter a valid mobile number (7–15 digits).');
+      return;
+    }
+    if (password.length < 6) {
+      setError('Password must be at least 6 characters.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError('Password and Confirm Password do not match.');
+      return;
+    }
+    if (!confirmedPhoto) {
+      setError('Please capture and confirm your live camera photograph before registering.');
+      return;
+    }
+
     setBusy(true);
     soundManager.playClick();
     try {
-      if (tab === 'login') {
-        await login(identifier, password);
-      } else {
-        await register({ username, email: email || undefined, displayName: displayName || username, password, avatar });
-      }
+      await register({
+        fullName: cleanFullName,
+        username: cleanUser,
+        email: cleanEmail,
+        mobile: cleanMobile,
+        displayName: cleanFullName.slice(0, 24),
+        password,
+        confirmPassword,
+        avatar,
+        photo: confirmedPhoto,
+      });
       navigate('home');
     } catch (err) {
-      setError(err.message || 'Authentication failed');
+      setError(err.message || 'Registration failed.');
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="max-w-md mx-auto px-4 py-10">
+    <div className={`${tab === 'register' ? 'max-w-3xl' : 'max-w-md'} mx-auto px-4 py-8 sm:py-10 transition-all`}>
       <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-6 sm:p-8 space-y-6">
         <div className="text-center space-y-2">
           <div className="w-14 h-14 mx-auto rounded-2xl bg-gradient-to-br from-amber-400 to-orange-500 flex items-center justify-center text-2xl shadow-lg">
-            👑
+            {tab === 'register' ? <Camera className="w-7 h-7 text-slate-950" /> : '👑'}
           </div>
           <h1 className="font-display text-2xl font-extrabold text-slate-900 dark:text-white">
-            {tab === 'login' ? 'Welcome Back' : 'Create Player Account'}
+            {tab === 'login' ? 'Welcome Back' : 'Verified Player Registration'}
           </h1>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-            Save your wins, captures, streaks, and match history across sessions.
+            {tab === 'login'
+              ? 'Sign in to access your profile, stats, and online matches.'
+              : 'Capture a live camera photograph and fill in your details to create your account.'}
           </p>
         </div>
 
         {/* Tab Toggle */}
-        <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-100 dark:bg-slate-800">
+        <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-100 dark:bg-slate-800 max-w-md mx-auto">
           <button
             type="button"
-            onClick={() => {
-              soundManager.playClick();
-              setTab('login');
-              setError('');
-            }}
+            onClick={() => switchTab('login')}
             className={`py-2.5 rounded-xl text-sm font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${
               tab === 'login'
                 ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
@@ -69,11 +152,7 @@ export default function AuthScreen({ navigate }) {
           </button>
           <button
             type="button"
-            onClick={() => {
-              soundManager.playClick();
-              setTab('register');
-              setError('');
-            }}
+            onClick={() => switchTab('register')}
             className={`py-2.5 rounded-xl text-sm font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${
               tab === 'register'
                 ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
@@ -91,109 +170,185 @@ export default function AuthScreen({ navigate }) {
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form onSubmit={handleSubmit} className="space-y-5">
           {tab === 'login' ? (
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5">
-                Username or Email
-              </label>
-              <input
-                type="text"
-                required
-                value={identifier}
-                onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="e.g. royal_player"
-                className="w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
-              />
-            </div>
-          ) : (
             <>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5">
-                    Username
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    minLength={3}
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    placeholder="player_one"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5">
-                    Display Name
-                  </label>
-                  <input
-                    type="text"
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="Alex"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
-                  />
-                </div>
-              </div>
-
               <div>
                 <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5">
-                  Email (optional)
+                  Username or Email
                 </label>
                 <input
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="you@example.com"
+                  type="text"
+                  required
+                  value={identifier}
+                  onChange={(e) => setIdentifier(e.target.value)}
+                  placeholder="e.g. royal_player"
                   className="w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
                 />
               </div>
 
               <div>
                 <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5">
-                  Choose Avatar
+                  Password
                 </label>
-                <div className="grid grid-cols-6 gap-2">
-                  {AVATARS.map((av) => (
-                    <button
-                      key={av.id}
-                      type="button"
-                      onClick={() => setAvatar(av.id)}
-                      className={`h-10 rounded-xl bg-gradient-to-br ${av.bg} flex items-center justify-center text-lg transition cursor-pointer ${
-                        avatar === av.id ? 'ring-3 ring-amber-400 scale-105' : 'opacity-70 hover:opacity-100'
-                      }`}
-                      title={av.label}
-                    >
-                      {av.emoji}
-                    </button>
-                  ))}
-                </div>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder="Enter your password"
+                  className="w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                />
               </div>
             </>
-          )}
+          ) : (
+            <div className="grid md:grid-cols-12 gap-6 items-start">
+              {/* Live Camera Column */}
+              <div className="md:col-span-5">
+                <CameraCapture
+                  active={tab === 'register'}
+                  confirmedPhoto={confirmedPhoto}
+                  onConfirmPhoto={(dataUrl) => {
+                    setConfirmedPhoto(dataUrl);
+                    setError('');
+                  }}
+                  onClearPhoto={() => setConfirmedPhoto('')}
+                  triggerRequestKey={cameraTriggerKey}
+                />
+              </div>
 
-          <div>
-            <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5">
-              Password
-            </label>
-            <input
-              type="password"
-              required
-              minLength={6}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="At least 6 characters"
-              className="w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
-            />
-          </div>
+              {/* Registration Fields Column */}
+              <div className="md:col-span-7 space-y-3.5">
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                      Full Name *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={2}
+                      maxLength={48}
+                      value={fullName}
+                      onChange={(e) => setFullName(e.target.value)}
+                      placeholder="Aman Sharma"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                      Unique Username *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      maxLength={24}
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      placeholder="aman_royale"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                      Email Address *
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="you@example.com"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                      Mobile Number *
+                    </label>
+                    <input
+                      type="tel"
+                      required
+                      value={mobile}
+                      onChange={(e) => setMobile(e.target.value)}
+                      placeholder="+91 9876543210"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                      Password *
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="At least 6 characters"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                      Confirm Password *
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter password"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5">
+                    Game Board Icon
+                  </label>
+                  <div className="grid grid-cols-6 gap-2">
+                    {AVATARS.map((av) => (
+                      <button
+                        key={av.id}
+                        type="button"
+                        onClick={() => setAvatar(av.id)}
+                        className={`h-9 rounded-xl bg-gradient-to-br ${av.bg} flex items-center justify-center text-base transition cursor-pointer ${
+                          avatar === av.id ? 'ring-3 ring-amber-400 scale-105' : 'opacity-70 hover:opacity-100'
+                        }`}
+                        title={av.label}
+                      >
+                        {av.emoji}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
           <button
             type="submit"
-            disabled={busy}
-            className="w-full py-3 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-extrabold text-sm shadow-lg shadow-amber-500/25 hover:brightness-105 disabled:opacity-60 transition cursor-pointer"
+            disabled={busy || (tab === 'register' && !confirmedPhoto)}
+            className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-extrabold text-sm shadow-lg shadow-amber-500/25 hover:brightness-105 disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer"
           >
-            {busy ? 'Please wait...' : tab === 'login' ? 'Sign In' : 'Create Account'}
+            {busy
+              ? 'Please wait...'
+              : tab === 'login'
+              ? 'Sign In'
+              : confirmedPhoto
+              ? 'Complete Registration'
+              : 'Capture & Confirm Photo to Register'}
           </button>
         </form>
 

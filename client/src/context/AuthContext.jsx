@@ -66,10 +66,30 @@ export function AuthProvider({ children }) {
     return data.user;
   };
 
-  const register = async ({ username, email, displayName, password, avatar }) => {
+  const register = async ({
+    fullName,
+    username,
+    email,
+    mobile,
+    displayName,
+    password,
+    confirmPassword,
+    avatar,
+    photo,
+  }) => {
     const data = await apiRequest('/api/auth/register', {
       method: 'POST',
-      body: JSON.stringify({ username, email, displayName, password, avatar }),
+      body: JSON.stringify({
+        fullName,
+        username,
+        email,
+        mobile,
+        displayName,
+        password,
+        confirmPassword,
+        avatar,
+        photo,
+      }),
     });
     setStoredToken(data.token);
     setUser({ ...data.user, isGuest: false });
@@ -108,6 +128,7 @@ export function AuthProvider({ children }) {
         user,
         guest,
         activePlayer,
+        authToken: getStoredToken(),
         isAuthenticated: Boolean(user),
         loading,
         login,
