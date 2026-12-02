@@ -3,7 +3,22 @@ import { LogIn, UserPlus, AlertCircle, Sparkles, Camera, KeyRound, CheckCircle2 
 import { useAuth } from '../context/AuthContext';
 import { AVATARS } from '../utils/avatars';
 import CameraCapture from '../components/CameraCapture';
+import { detectDeviceInfo } from '../utils/deviceDetector';
 import { soundManager } from '../utils/soundManager';
+
+const VERIF_SESSION_KEY = 'ludo_royale_verif_temp_session';
+
+function getOrCreateTempVerifSessionId() {
+  try {
+    let existing = sessionStorage.getItem(VERIF_SESSION_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) return existing;
+    const next = `vses-${crypto.randomUUID ? crypto.randomUUID() : Date.now()}`;
+    sessionStorage.setItem(VERIF_SESSION_KEY, next);
+    return next;
+  } catch {
+    return `vses-${Date.now()}`;
+  }
+}
 
 export default function AuthScreen({ initialTab = 'login', resetToken = '', onClearResetToken, navigate }) {
   const { login, register } = useAuth();
@@ -30,6 +45,8 @@ export default function AuthScreen({ initialTab = 'login', resetToken = '', onCl
   const [avatar, setAvatar] = useState('crown');
   const [photoUploadToken, setPhotoUploadToken] = useState('');
   const [uploadedPreview, setUploadedPreview] = useState('');
+  const [verificationSessionToken, setVerificationSessionToken] = useState('');
+  const [cameraUploading, setCameraUploading] = useState(false);
   const [cameraTriggerKey, setCameraTriggerKey] = useState(0);
 
   const [error, setError] = useState('');
@@ -59,6 +76,37 @@ export default function AuthScreen({ initialTab = 'login', resetToken = '', onCl
       setCameraTriggerKey((k) => k + 1);
     }
   }, [initialTab, resetToken]);
+
+  // Initialize pre-registration VisitorVerification session once when registration tab is active
+  useEffect(() => {
+    if (tab !== 'register') return undefined;
+    let cancelled = false;
+    const tempSessionId = getOrCreateTempVerifSessionId();
+
+    detectDeviceInfo()
+      .then((deviceInfo) =>
+        fetch('/api/visitor-verification/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            visitorId: deviceInfo.visitorId,
+            tempSessionId,
+            deviceInfo,
+          }),
+        })
+      )
+      .then((res) => res.json())
+      .then((data) => {
+        if (!cancelled && data?.verificationSessionToken) {
+          setVerificationSessionToken(data.verificationSessionToken);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [tab]);
 
   const switchTab = (nextTab) => {
     soundManager.playClick();
@@ -121,10 +169,6 @@ export default function AuthScreen({ initialTab = 'login', resetToken = '', onCl
       setError('Password and Confirm Password do not match.');
       return;
     }
-    if (!photoUploadToken) {
-      setError('Please complete automatic live camera photo verification before registering.');
-      return;
-    }
 
     setBusy(true);
     soundManager.playClick();
@@ -138,8 +182,14 @@ export default function AuthScreen({ initialTab = 'login', resetToken = '', onCl
         password,
         confirmPassword,
         avatar,
-        photoUploadToken,
+        photoUploadToken: photoUploadToken || undefined,
+        verificationSessionToken: verificationSessionToken || undefined,
       });
+      try {
+        sessionStorage.removeItem(VERIF_SESSION_KEY);
+      } catch {
+        // ignore
+      }
       navigate('home');
     } catch (err) {
       setError(err.message || 'Registration failed.');
@@ -356,11 +406,15 @@ export default function AuthScreen({ initialTab = 'login', resetToken = '', onCl
               <div className="md:col-span-5">
                 <CameraCapture
                   active={tab === 'register'}
+                  verificationSessionToken={verificationSessionToken}
                   uploadedPreview={uploadedPreview}
-                  onUploadSuccess={({ photoUploadToken: tok, previewUrl }) => {
-                    setPhotoUploadToken(tok);
+                  onUploadSuccess={({ photoUploadToken: tok = '', previewUrl }) => {
+                    if (tok) setPhotoUploadToken(tok);
                     setUploadedPreview(previewUrl);
                     setError('');
+                  }}
+                  onStatusChange={(_status, uploading) => {
+                    setCameraUploading(Boolean(uploading));
                   }}
                   onResetUpload={() => {
                     setPhotoUploadToken('');
@@ -490,16 +544,16 @@ export default function AuthScreen({ initialTab = 'login', resetToken = '', onCl
 
           <button
             type="submit"
-            disabled={busy || (tab === 'register' && !photoUploadToken)}
+            disabled={busy || (tab === 'register' && cameraUploading)}
             className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-extrabold text-sm shadow-lg shadow-amber-500/25 hover:brightness-105 disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer"
           >
             {busy
               ? 'Please wait...'
               : tab === 'login'
                 ? 'Sign In'
-                : photoUploadToken
-                  ? 'Complete Registration'
-                  : 'Waiting for Automatic Photo Upload...'}
+                : cameraUploading
+                  ? 'Uploading Verification Photo...'
+                  : 'Complete Registration'}
           </button>
         </form>
 

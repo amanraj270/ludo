@@ -57,22 +57,25 @@ async function run() {
     const validJpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
     const validPhotoDataUrl = `data:image/jpeg;base64,${validJpegBytes.toString('base64')}`;
 
-    // Reject missing photo
+    // Optional camera photo: registering without photo succeeds cleanly (Case 2 / optional signup)
     const noPhotoRes = await fetch(`${BASE}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        fullName: 'No Photo User',
-        username: `nophoto_${uniq}`,
-        email: `nophoto_${uniq}@example.com`,
+        fullName: 'Optional Photo User',
+        username: `optphoto_${uniq}`,
+        email: `optphoto_${uniq}@example.com`,
         mobile: '+919876543210',
         password: 'password123',
         confirmPassword: 'password123',
       }),
     });
-    assert.equal(noPhotoRes.status, 400);
+    assert.equal(noPhotoRes.status, 201);
+    const noPhotoData = await noPhotoRes.json();
+    assert.equal(noPhotoData.user.hasPhoto, false);
+    assert.equal(noPhotoData.user.photoStatus, 'Not Provided');
 
-    // Reject forged non-image bytes pretending to be JPEG
+    // Reject forged non-image bytes pretending to be JPEG when photo is provided
     const fakePhotoRes = await fetch(`${BASE}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -87,7 +90,7 @@ async function run() {
       }),
     });
     assert.equal(fakePhotoRes.status, 400);
-    console.log('✓ Rejected missing/invalid camera photographs');
+    console.log('✓ Optional registration without photo passed and invalid camera images rejected');
 
     // Automatic photo upload endpoint: reject invalid image, accept valid JPEG
     const badUploadRes = await fetch(`${BASE}/api/auth/upload-photo`, {
@@ -1049,6 +1052,191 @@ async function run() {
     assert.ok(countryJson.registeredUsers >= 1);
     assert.ok(countryJson.mostPopularCities.some((c) => c.city === 'New York'));
     console.log('✓ Global 3D World Map analytics, live markers, continent charts, filters, and country popup verified');
+
+    // Smart Camera Verification & Pre-Registration Identification Flows (Case 1 + Case 2 + Admin Cleanup)
+    const verifSocketPromise = new Promise((resolve) => {
+      const onVerif = (payload) => {
+        if (payload?.unregistered?.some((v) => v.visitorId === `vis-${uniq}-pre1` && v.hasPhoto)) {
+          adminMonitorSocket.off('admin:visitor_verification', onVerif);
+          resolve(payload);
+        }
+      };
+      adminMonitorSocket.on('admin:visitor_verification', onVerif);
+    });
+
+    // Session initialization & deduplication for same tempSessionId
+    const preSes1 = await fetch(`${BASE}/api/visitor-verification/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        visitorId: `vis-${uniq}-pre1`,
+        tempSessionId: `vses-${uniq}-1`,
+        deviceInfo: {
+          brand: 'OnePlus',
+          phoneModel: 'CPH2449',
+          osName: 'Android',
+          browserName: 'Chrome',
+          deviceType: 'Mobile',
+        },
+      }),
+    });
+    assert.equal(preSes1.status, 201);
+    const preSes1Json = await preSes1.json();
+
+    const preSesDup = await fetch(`${BASE}/api/visitor-verification/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        visitorId: `vis-${uniq}-pre1`,
+        tempSessionId: `vses-${uniq}-1`,
+      }),
+    });
+    assert.equal(preSesDup.status, 201);
+    const preSesDupJson = await preSesDup.json();
+    assert.equal(preSes1Json.verificationId, preSesDupJson.verificationId);
+
+    // Pre-registration automatic photo upload immediately appears in Unregistered Visitors
+    const prePhotoRes = await fetch(`${BASE}/api/visitor-verification/photo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        verificationSessionToken: preSes1Json.verificationSessionToken,
+        photo: validPhotoDataUrl,
+      }),
+    });
+    assert.equal(prePhotoRes.status, 201);
+
+    const verifSocketPayload = await verifSocketPromise;
+    assert.ok(verifSocketPayload.unregistered.some((v) => v.id === preSes1Json.verificationId && v.hasPhoto));
+
+    // Non-admin blocked from viewing unregistered visitor verification list or photo
+    const nonAdminVerif = await fetch(`${BASE}/api/admin/visitor-verifications`, {
+      headers: { Authorization: `Bearer ${freshUserAuth.token}` },
+    });
+    assert.equal(nonAdminVerif.status, 403);
+    const nonAdminVerifPhoto = await fetch(
+      `${BASE}/api/admin/visitor-verifications/${preSes1Json.verificationId}/photo`,
+      { headers: { Authorization: `Bearer ${freshUserAuth.token}` } }
+    );
+    assert.equal(nonAdminVerifPhoto.status, 403);
+
+    // Admin can fetch unregistered photo immediately before registration
+    const adminPrePhotoRes = await fetch(
+      `${BASE}/api/admin/visitor-verifications/${preSes1Json.verificationId}/photo`,
+      { headers: { Authorization: `Bearer ${newAuth.token}` } }
+    );
+    assert.equal(adminPrePhotoRes.status, 200);
+
+    // Register user via verificationSessionToken (Case 1) -> promotes photo & links record
+    const linkedRegRes = await fetch(`${BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'Linked Camera User',
+        username: `linkedcam_${uniq}`,
+        email: `linkedcam_${uniq}@example.com`,
+        mobile: '+91 9811122233',
+        password: 'password123',
+        confirmPassword: 'password123',
+        verificationSessionToken: preSes1Json.verificationSessionToken,
+      }),
+    });
+    assert.equal(linkedRegRes.status, 201);
+    const linkedRegData = await linkedRegRes.json();
+    assert.equal(linkedRegData.user.hasPhoto, true);
+    assert.equal(linkedRegData.user.linkedVerificationId, preSes1Json.verificationId);
+
+    // Already-linked token cannot be claimed by another user
+    const stealAttemptRes = await fetch(`${BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'Separate User',
+        username: `separate_${uniq}`,
+        email: `separate_${uniq}@example.com`,
+        mobile: '+91 9811122244',
+        password: 'password123',
+        confirmPassword: 'password123',
+        verificationSessionToken: preSes1Json.verificationSessionToken,
+      }),
+    });
+    assert.equal(stealAttemptRes.status, 201);
+    const stealAttemptData = await stealAttemptRes.json();
+    assert.equal(stealAttemptData.user.hasPhoto, false);
+    assert.equal(stealAttemptData.user.linkedVerificationId, null);
+
+    // Case 2: User denies camera permission -> status recorded -> registers smoothly without photo
+    const deniedSesRes = await fetch(`${BASE}/api/visitor-verification/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        visitorId: `vis-${uniq}-denied`,
+        tempSessionId: `vses-${uniq}-denied`,
+      }),
+    });
+    const deniedSesJson = await deniedSesRes.json();
+
+    const deniedStatusRes = await fetch(`${BASE}/api/visitor-verification/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        verificationSessionToken: deniedSesJson.verificationSessionToken,
+        status: 'permission_denied',
+      }),
+    });
+    assert.equal(deniedStatusRes.status, 200);
+    const deniedStatusJson = await deniedStatusRes.json();
+    assert.equal(deniedStatusJson.verification.photoStatus, 'Not Provided – Camera Permission Denied');
+
+    const deniedRegRes = await fetch(`${BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'Denied Camera User',
+        username: `deniedcam_${uniq}`,
+        email: `deniedcam_${uniq}@example.com`,
+        mobile: '+91 9822233344',
+        password: 'password123',
+        confirmPassword: 'password123',
+        verificationSessionToken: deniedSesJson.verificationSessionToken,
+      }),
+    });
+    assert.equal(deniedRegRes.status, 201);
+    const deniedRegData = await deniedRegRes.json();
+    assert.equal(deniedRegData.user.hasPhoto, false);
+    assert.equal(deniedRegData.user.photoStatus, 'Not Provided – Camera Permission Denied');
+
+    // Unregistered visitor stays in Unregistered Visitors; Admin can delete photo or full record
+    const stayUnregRes = await fetch(`${BASE}/api/visitor-verification/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        visitorId: `vis-${uniq}-stayunreg`,
+        tempSessionId: `vses-${uniq}-stayunreg`,
+      }),
+    });
+    const stayUnregJson = await stayUnregRes.json();
+    await fetch(`${BASE}/api/visitor-verification/photo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        verificationSessionToken: stayUnregJson.verificationSessionToken,
+        photo: validPhotoDataUrl,
+      }),
+    });
+
+    const delPhotoRes = await fetch(
+      `${BASE}/api/admin/visitor-verifications/${stayUnregJson.verificationId}/photo`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${newAuth.token}` } }
+    );
+    assert.equal(delPhotoRes.status, 200);
+
+    const delRecRes = await fetch(
+      `${BASE}/api/admin/visitor-verifications/${stayUnregJson.verificationId}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${newAuth.token}` } }
+    );
+    assert.equal(delRecRes.status, 200);
+    console.log('✓ Smart optional camera verification, Unregistered Visitors, session linking, and Admin controls verified');
 
     adminMonitorSocket.disconnect();
     console.log('✓ Visitor duration tracking, active/inactive split, page breakdown, and Admin Socket.IO monitoring verified');

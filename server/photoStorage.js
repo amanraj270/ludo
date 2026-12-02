@@ -5,12 +5,16 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const uploadsDir = path.resolve(__dirname, '../data/uploads/users');
 const pendingDir = path.resolve(__dirname, '../data/uploads/pending');
+const verificationsDir = path.resolve(__dirname, '../data/uploads/verifications');
 
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
 if (!fs.existsSync(pendingDir)) {
   fs.mkdirSync(pendingDir, { recursive: true });
+}
+if (!fs.existsSync(verificationsDir)) {
+  fs.mkdirSync(verificationsDir, { recursive: true });
 }
 
 const MAX_PHOTO_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -136,6 +140,47 @@ export function deleteStoredPhoto(filename) {
     }
   } catch (err) {
     console.error('Failed to delete stored photo:', err);
+  }
+  return false;
+}
+
+export function saveVerificationPhoto(verificationId, photoDataUrl) {
+  const { ext, buffer } = parseAndValidatePhotoDataUrl(photoDataUrl);
+  const safeId = String(verificationId).replace(/[^a-zA-Z0-9_-]/g, '');
+  const filename = `${safeId}.${ext}`;
+  const fullPath = path.join(verificationsDir, filename);
+  fs.writeFileSync(fullPath, buffer);
+  return filename;
+}
+
+export function resolveVerificationPhotoFullPath(filename) {
+  if (!filename) return null;
+  const safeName = path.basename(filename);
+  const fullPath = path.join(verificationsDir, safeName);
+  if (!fullPath.startsWith(verificationsDir)) return null;
+  return fs.existsSync(fullPath) ? fullPath : null;
+}
+
+export function promoteVerificationPhotoToUser(verificationFilename, userId) {
+  const srcPath = resolveVerificationPhotoFullPath(verificationFilename);
+  if (!srcPath) return null;
+  const ext = path.extname(srcPath).replace('.', '') || 'jpg';
+  const safeUserId = String(userId).replace(/[^a-zA-Z0-9_-]/g, '');
+  const destFilename = `${safeUserId}.${ext}`;
+  const destPath = path.join(uploadsDir, destFilename);
+  fs.copyFileSync(srcPath, destPath);
+  return destFilename;
+}
+
+export function deleteVerificationPhoto(filename) {
+  try {
+    const fullPath = resolveVerificationPhotoFullPath(filename);
+    if (fullPath) {
+      fs.unlinkSync(fullPath);
+      return true;
+    }
+  } catch (err) {
+    console.error('Failed to delete verification photo:', err);
   }
   return false;
 }

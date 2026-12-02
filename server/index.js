@@ -56,6 +56,15 @@ import {
   getVisitorLocationDetail,
   getGlobalWorldAnalytics,
   getGlobalCountryDetail,
+  createOrGetVisitorVerificationSession,
+  getVisitorVerificationByTempSession,
+  getVisitorVerificationById,
+  updateVisitorVerificationPhoto,
+  updateVisitorVerificationStatus,
+  linkVisitorVerificationToUser,
+  getVisitorVerificationAdminOverview,
+  deleteVisitorVerificationPhotoRecord,
+  deleteVisitorVerificationRecord,
 } from './db.js';
 import { extractClientIp, resolveIpLocation } from './geoService.js';
 import {
@@ -65,6 +74,10 @@ import {
   deletePendingPhoto,
   resolvePhotoFullPath,
   deleteStoredPhoto,
+  saveVerificationPhoto,
+  resolveVerificationPhotoFullPath,
+  promoteVerificationPhotoToUser,
+  deleteVerificationPhoto,
 } from './photoStorage.js';
 import {
   hashPassword,
@@ -111,6 +124,155 @@ app.get('/api/health', (_req, res) => {
     uptime: process.uptime(),
     activeRooms: roomManager.rooms.size,
   });
+});
+
+app.post('/api/visitor-verification/session', (req, res) => {
+  try {
+    const body = req.body || {};
+    const visitorId = String(body.visitorId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(visitorId)) {
+      return res.status(400).json({ error: 'Valid visitorId is required.' });
+    }
+    const rawTemp = String(body.tempSessionId || '').trim();
+    const tempSessionId = /^[a-zA-Z0-9_-]{8,64}$/.test(rawTemp)
+      ? rawTemp
+      : `vses-${crypto.randomUUID()}`;
+
+    const dev = body.deviceInfo && typeof body.deviceInfo === 'object' ? body.deviceInfo : {};
+    const clean = (v, fb, max = 48) => {
+      const s = String(v || '').trim();
+      return s ? s.slice(0, max) : fb;
+    };
+    const allowedTypes = new Set(['Mobile', 'Tablet', 'Desktop']);
+    const deviceType = allowedTypes.has(dev.deviceType) ? dev.deviceType : 'Desktop';
+
+    const record = createOrGetVisitorVerificationSession({
+      id: `vv-${crypto.randomUUID()}`,
+      visitorId,
+      tempSessionId,
+      deviceBrand: clean(dev.brand, 'Unknown Brand'),
+      deviceModel: clean(dev.phoneModel, 'Unknown Model', 64),
+      osName: clean(dev.osName, 'Unknown OS', 40),
+      browserName: clean(dev.browserName, 'Unknown Browser'),
+      deviceType,
+    });
+
+    const verificationSessionToken = signToken(
+      {
+        vSessionId: record.tempSessionId,
+        verificationId: record.id,
+        visitorId: record.visitorId,
+        purpose: 'visitor_verif',
+      },
+      3600
+    );
+
+    broadcastAdminVerificationUpdate();
+    res.status(201).json({
+      ok: true,
+      verificationId: record.id,
+      tempSessionId: record.tempSessionId,
+      verificationSessionToken,
+      verification: record,
+    });
+  } catch (err) {
+    console.error('Visitor verification session error:', err);
+    res.status(500).json({ error: 'Failed to initialize visitor verification session.' });
+  }
+});
+
+app.post('/api/visitor-verification/photo', (req, res) => {
+  try {
+    const { verificationSessionToken, photo } = req.body || {};
+    if (!verificationSessionToken || !photo) {
+      return res.status(400).json({ error: 'Verification session token and photograph are required.' });
+    }
+    const decoded = verifyToken(String(verificationSessionToken));
+    if (!decoded || decoded.purpose !== 'visitor_verif' || !decoded.vSessionId) {
+      return res.status(400).json({ error: 'Verification session expired or invalid.' });
+    }
+    const existing = getVisitorVerificationByTempSession(decoded.vSessionId);
+    if (!existing) {
+      return res.status(404).json({ error: 'Visitor verification session not found.' });
+    }
+    if (existing.registrationStatus === 'Registered') {
+      return res.status(409).json({ error: 'Verification session already completed registration.' });
+    }
+
+    let filename;
+    try {
+      if (existing.photoPath) {
+        deleteVerificationPhoto(existing.photoPath);
+      }
+      filename = saveVerificationPhoto(existing.id, photo);
+    } catch (photoErr) {
+      return res.status(400).json({ error: photoErr.message || 'Invalid photograph.' });
+    }
+
+    const updated = updateVisitorVerificationPhoto({
+      tempSessionId: existing.tempSessionId,
+      photoPath: filename,
+      verificationStatus: 'photo_captured',
+      photoStatus: 'Photo Captured',
+    });
+
+    broadcastAdminVerificationUpdate();
+    res.status(201).json({
+      ok: true,
+      verification: updated,
+      message: 'Photograph uploaded successfully and sent to Admin Portal.',
+    });
+  } catch (err) {
+    console.error('Visitor verification photo error:', err);
+    res.status(500).json({ error: 'Failed to save visitor verification photograph.' });
+  }
+});
+
+app.post('/api/visitor-verification/status', (req, res) => {
+  try {
+    const { verificationSessionToken, status } = req.body || {};
+    if (!verificationSessionToken) {
+      return res.status(400).json({ error: 'Verification session token is required.' });
+    }
+    const decoded = verifyToken(String(verificationSessionToken));
+    if (!decoded || decoded.purpose !== 'visitor_verif' || !decoded.vSessionId) {
+      return res.status(400).json({ error: 'Verification session expired or invalid.' });
+    }
+    const existing = getVisitorVerificationByTempSession(decoded.vSessionId);
+    if (!existing) {
+      return res.status(404).json({ error: 'Visitor verification session not found.' });
+    }
+    if (existing.registrationStatus === 'Registered') {
+      return res.json({ ok: true, verification: existing });
+    }
+
+    let verificationStatus = 'skipped';
+    let photoStatus = 'Not Provided – Skipped by User';
+    if (status === 'permission_denied') {
+      verificationStatus = 'permission_denied';
+      photoStatus = 'Not Provided – Camera Permission Denied';
+    } else if (status === 'unavailable') {
+      verificationStatus = 'unavailable';
+      photoStatus = 'Not Provided – Camera Unavailable';
+    }
+
+    if (existing.photoPath) {
+      deleteVerificationPhoto(existing.photoPath);
+    }
+
+    const updated = updateVisitorVerificationStatus({
+      tempSessionId: existing.tempSessionId,
+      verificationStatus,
+      photoStatus,
+      clearPhoto: true,
+    });
+
+    broadcastAdminVerificationUpdate();
+    res.json({ ok: true, verification: updated });
+  } catch (err) {
+    console.error('Visitor verification status error:', err);
+    res.status(500).json({ error: 'Failed to update visitor verification status.' });
+  }
 });
 
 app.post('/api/auth/upload-photo', (req, res) => {
@@ -161,6 +323,7 @@ app.post('/api/auth/register', (req, res) => {
       avatar,
       photo,
       photoUploadToken,
+      verificationSessionToken,
     } = req.body || {};
 
     const cleanFullName = String(fullName || displayName || '').trim();
@@ -192,12 +355,21 @@ app.post('/api/auth/register', (req, res) => {
     if (getUserWithPasswordByIdentifier(cleanEmail)) {
       return res.status(409).json({ error: 'Email is already registered.' });
     }
-    if (!photoUploadToken && !photo) {
-      return res.status(400).json({ error: 'An automatically captured and uploaded camera photograph is required.' });
-    }
 
     const userId = `user-${crypto.randomUUID()}`;
     let photoPath = null;
+    let photoStatus = 'Not Provided';
+    let linkedVerification = null;
+
+    if (verificationSessionToken) {
+      const decodedVerif = verifyToken(String(verificationSessionToken));
+      if (decodedVerif && decodedVerif.purpose === 'visitor_verif' && decodedVerif.vSessionId) {
+        const candidate = getVisitorVerificationByTempSession(decodedVerif.vSessionId);
+        if (candidate && !candidate.linkedUserId) {
+          linkedVerification = candidate;
+        }
+      }
+    }
 
     if (photoUploadToken) {
       const decodedUpload = verifyToken(String(photoUploadToken));
@@ -213,12 +385,21 @@ app.post('/api/auth/register', (req, res) => {
         return res.status(400).json({ error: 'Uploaded photograph file not found. Please retry camera verification.' });
       }
       consumePendingUpload(pending.id);
-    } else {
+      photoStatus = 'Photo Captured';
+    } else if (photo) {
       try {
         photoPath = saveCapturedPhoto(userId, photo);
+        photoStatus = 'Photo Captured';
       } catch (photoErr) {
         return res.status(400).json({ error: photoErr.message || 'Invalid camera photograph.' });
       }
+    } else if (linkedVerification?.photoPath) {
+      photoPath = promoteVerificationPhotoToUser(linkedVerification.photoPath, userId);
+      if (photoPath) {
+        photoStatus = linkedVerification.photoStatus || 'Photo Captured';
+      }
+    } else if (linkedVerification?.photoStatus && linkedVerification.photoStatus !== 'Pending') {
+      photoStatus = linkedVerification.photoStatus;
     }
 
     const user = createUser({
@@ -230,10 +411,21 @@ app.post('/api/auth/register', (req, res) => {
       mobile: cleanMobile.slice(0, 20),
       passwordHash: hashPassword(String(password)),
       photoPath,
+      photoStatus,
+      linkedVerificationId: linkedVerification ? linkedVerification.id : null,
       avatar: avatar || 'crown',
       status: 'active',
       role: 'user',
     });
+
+    if (linkedVerification) {
+      linkVisitorVerificationToUser({
+        tempSessionId: linkedVerification.tempSessionId,
+        userId: user.id,
+        username: user.username,
+      });
+      broadcastAdminVerificationUpdate();
+    }
 
     logAdminAction({
       id: crypto.randomUUID(),
@@ -241,7 +433,7 @@ app.post('/api/auth/register', (req, res) => {
       action: 'USER_REGISTERED',
       targetType: 'user',
       targetId: user.id,
-      details: `${user.fullName} (@${user.username}) registered with live photo`,
+      details: `${user.fullName} (@${user.username}) registered (${photoPath ? 'with live photo' : photoStatus})`,
     });
 
     recordPasswordHistory({
@@ -594,6 +786,16 @@ function broadcastAdminLocationUpdate(arrival = null) {
     });
   } catch (err) {
     console.error('Failed to broadcast admin visitor location:', err);
+  }
+}
+
+function broadcastAdminVerificationUpdate() {
+  const room = io.sockets.adapter.rooms.get('admin-monitoring');
+  if (!room || room.size === 0) return;
+  try {
+    io.to('admin-monitoring').emit('admin:visitor_verification', getVisitorVerificationAdminOverview());
+  } catch (err) {
+    console.error('Failed to broadcast admin visitor verification:', err);
   }
 }
 
@@ -1504,6 +1706,78 @@ app.get('/api/admin/global-map/analytics', adminMiddleware, (req, res) => {
 
 app.get('/api/admin/global-map/country/:countryQuery', adminMiddleware, (req, res) => {
   res.json(getGlobalCountryDetail(req.params.countryQuery));
+});
+
+app.get('/api/admin/visitor-verifications', adminMiddleware, (_req, res) => {
+  res.json(getVisitorVerificationAdminOverview());
+});
+
+app.get('/api/admin/visitor-verifications/:id/photo', (req, res) => {
+  const authHeader = req.headers.authorization || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+  const queryToken = req.query.token ? String(req.query.token) : null;
+  const rawToken = bearer || queryToken;
+
+  const adminCheck = verifyAdminSessionToken(rawToken);
+  if (adminCheck.error) {
+    return res.status(adminCheck.status).json({ error: adminCheck.error });
+  }
+
+  const record = getVisitorVerificationById(req.params.id);
+  if (!record || !record.photoPath) {
+    return res.status(404).json({ error: 'Visitor verification photograph not found.' });
+  }
+
+  const fullPath =
+    resolveVerificationPhotoFullPath(record.photoPath) ||
+    (record.linkedUserId ? resolvePhotoFullPath(getUserPhotoPath(record.linkedUserId)) : null);
+
+  if (!fullPath) {
+    return res.status(404).json({ error: 'Photograph file not found.' });
+  }
+
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.sendFile(fullPath);
+});
+
+app.delete('/api/admin/visitor-verifications/:id/photo', adminMiddleware, (req, res) => {
+  const result = deleteVisitorVerificationPhotoRecord(req.params.id);
+  if (!result.deleted) {
+    return res.status(404).json({ error: 'Visitor verification record not found.' });
+  }
+  if (result.photoPath) {
+    deleteVerificationPhoto(result.photoPath);
+  }
+  logAdminAction({
+    id: crypto.randomUUID(),
+    adminName: req.admin.adminName,
+    action: 'VISITOR_VERIFICATION_PHOTO_DELETED',
+    targetType: 'visitor_verification',
+    targetId: req.params.id,
+    details: `Removed visitor verification photograph for ${req.params.id}`,
+  });
+  broadcastAdminVerificationUpdate();
+  res.json({ ok: true });
+});
+
+app.delete('/api/admin/visitor-verifications/:id', adminMiddleware, (req, res) => {
+  const result = deleteVisitorVerificationRecord(req.params.id);
+  if (!result.deleted) {
+    return res.status(404).json({ error: 'Visitor verification record not found.' });
+  }
+  if (result.photoPath) {
+    deleteVerificationPhoto(result.photoPath);
+  }
+  logAdminAction({
+    id: crypto.randomUUID(),
+    adminName: req.admin.adminName,
+    action: 'VISITOR_VERIFICATION_DELETED',
+    targetType: 'visitor_verification',
+    targetId: req.params.id,
+    details: `Deleted visitor verification record ${req.params.id}`,
+  });
+  broadcastAdminVerificationUpdate();
+  res.json({ ok: true });
 });
 
 // --- Socket.IO Real-Time Multiplayer ---

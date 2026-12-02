@@ -223,6 +223,28 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_vis_loc_visits_vid ON visitor_location_visits (visitor_id, visited_at);
   CREATE INDEX IF NOT EXISTS idx_vis_loc_visits_time ON visitor_location_visits (visited_at);
+
+  CREATE TABLE IF NOT EXISTS visitor_verifications (
+    id TEXT PRIMARY KEY,
+    visitor_id TEXT NOT NULL,
+    temp_session_id TEXT UNIQUE NOT NULL,
+    photo_path TEXT,
+    visit_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    verification_status TEXT NOT NULL DEFAULT 'pending',
+    photo_status TEXT NOT NULL DEFAULT 'Pending',
+    registration_status TEXT NOT NULL DEFAULT 'Not Registered',
+    linked_user_id TEXT,
+    linked_username TEXT,
+    device_brand TEXT NOT NULL DEFAULT 'Unknown Brand',
+    device_model TEXT NOT NULL DEFAULT 'Unknown Model',
+    os_name TEXT NOT NULL DEFAULT 'Unknown OS',
+    browser_name TEXT NOT NULL DEFAULT 'Unknown Browser',
+    device_type TEXT NOT NULL DEFAULT 'Desktop'
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_vis_verif_visitor ON visitor_verifications (visitor_id, visit_at);
+  CREATE INDEX IF NOT EXISTS idx_vis_verif_status ON visitor_verifications (registration_status, visit_at);
 `);
 
 for (const tbl of ['ip_geo_cache', 'visitor_locations', 'visitor_location_visits']) {
@@ -248,6 +270,8 @@ const migrations = [
   ['password_updated_at', `ALTER TABLE users ADD COLUMN password_updated_at INTEGER`],
   ['must_change_password', `ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0`],
   ['session_version', `ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1`],
+  ['photo_status', `ALTER TABLE users ADD COLUMN photo_status TEXT`],
+  ['linked_verification_id', `ALTER TABLE users ADD COLUMN linked_verification_id TEXT`],
 ];
 for (const [col, sql] of migrations) {
   if (!userColumns.has(col)) {
@@ -401,19 +425,22 @@ export function createUser({
   mobile = null,
   passwordHash,
   photoPath = null,
+  photoStatus = null,
+  linkedVerificationId = null,
   avatar = 'crown',
   status = 'active',
   role = 'user',
 }) {
   const now = Date.now();
+  const resolvedPhotoStatus = photoStatus || (photoPath ? 'Photo Captured' : 'Not Provided');
   const stmt = db.prepare(`
     INSERT INTO users (
       id, username, email, full_name, display_name, mobile,
-      password_hash, photo_path, avatar, status, role,
+      password_hash, photo_path, photo_status, linked_verification_id, avatar, status, role,
       password_updated_at, must_change_password, session_version,
       created_at, updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)
   `);
   stmt.run(
     id,
@@ -424,6 +451,8 @@ export function createUser({
     mobile || null,
     passwordHash,
     photoPath,
+    resolvedPhotoStatus,
+    linkedVerificationId,
     avatar,
     status,
     role,
@@ -441,6 +470,8 @@ export function getUserById(id) {
            display_name AS displayName,
            mobile,
            photo_path AS photoPath,
+           photo_status AS photoStatus,
+           linked_verification_id AS linkedVerificationId,
            avatar,
            COALESCE(status, 'active') AS status,
            COALESCE(role, 'user') AS role,
@@ -461,6 +492,8 @@ export function getUserById(id) {
     displayName: row.displayName,
     mobile: row.mobile,
     hasPhoto,
+    photoStatus: row.photoStatus || (hasPhoto ? 'Photo Captured' : 'Not Provided'),
+    linkedVerificationId: row.linkedVerificationId || null,
     photoUrl: hasPhoto ? `/api/users/${row.id}/photo` : null,
     avatar: row.avatar,
     status: row.status,
@@ -615,6 +648,8 @@ export function getAllUsersForAdmin() {
            display_name AS displayName,
            mobile,
            photo_path AS photoPath,
+           photo_status AS photoStatus,
+           linked_verification_id AS linkedVerificationId,
            avatar,
            COALESCE(status, 'active') AS status,
            COALESCE(role, 'user') AS role,
@@ -625,11 +660,36 @@ export function getAllUsersForAdmin() {
     ORDER BY created_at DESC
   `).all();
 
-  return rows.map((r) => ({
-    ...r,
-    hasPhoto: Boolean(r.photoPath),
-    photoUrl: r.photoPath ? `/api/users/${r.id}/photo` : null,
-  }));
+  const linkedRows = db.prepare(`
+    SELECT id, visitor_id AS visitorId, temp_session_id AS tempSessionId,
+           photo_path AS photoPath, visit_at AS visitAt, verification_status AS verificationStatus,
+           photo_status AS photoStatus, linked_user_id AS linkedUserId
+    FROM visitor_verifications
+    WHERE linked_user_id IS NOT NULL
+  `).all();
+  const linkedMap = new Map(linkedRows.map((v) => [v.linkedUserId, v]));
+
+  return rows.map((r) => {
+    const linked = linkedMap.get(r.id) || null;
+    const hasPhoto = Boolean(r.photoPath);
+    return {
+      ...r,
+      hasPhoto,
+      photoStatus: r.photoStatus || (hasPhoto ? 'Photo Captured' : 'Not Provided'),
+      photoUrl: hasPhoto ? `/api/users/${r.id}/photo` : null,
+      linkedVerification: linked
+        ? {
+            id: linked.id,
+            visitorId: linked.visitorId,
+            tempSessionId: linked.tempSessionId,
+            visitAt: linked.visitAt,
+            verificationStatus: linked.verificationStatus,
+            photoStatus: linked.photoStatus,
+            hasVerificationPhoto: Boolean(linked.photoPath),
+          }
+        : null,
+    };
+  });
 }
 
 export function setUserStatus(id, status) {
@@ -2368,6 +2428,200 @@ export function getGlobalCountryDetail(countryQuery) {
     lastVisitorActivity: summary?.lastVisitorActivity || null,
     visitors: visitors.slice(0, 50),
   };
+}
+
+function mapVisitorVerificationRow(row) {
+  if (!row) return null;
+  const hasPhoto = Boolean(row.photo_path || row.photoPath);
+  const id = row.id;
+  return {
+    id,
+    visitorId: row.visitor_id ?? row.visitorId,
+    tempSessionId: row.temp_session_id ?? row.tempSessionId,
+    hasPhoto,
+    photoPath: row.photo_path ?? row.photoPath ?? null,
+    photoUrl: hasPhoto ? `/api/admin/visitor-verifications/${id}/photo` : null,
+    visitAt: row.visit_at ?? row.visitAt,
+    updatedAt: row.updated_at ?? row.updatedAt,
+    verificationStatus: row.verification_status ?? row.verificationStatus,
+    photoStatus: row.photo_status ?? row.photoStatus,
+    registrationStatus: row.registration_status ?? row.registrationStatus,
+    linkedUserId: row.linked_user_id ?? row.linkedUserId ?? null,
+    linkedUsername: row.linked_username ?? row.linkedUsername ?? null,
+    deviceBrand: row.device_brand ?? row.deviceBrand ?? 'Unknown Brand',
+    deviceModel: row.device_model ?? row.deviceModel ?? 'Unknown Model',
+    osName: row.os_name ?? row.osName ?? 'Unknown OS',
+    browserName: row.browser_name ?? row.browserName ?? 'Unknown Browser',
+    deviceType: row.device_type ?? row.deviceType ?? 'Desktop',
+  };
+}
+
+export function createOrGetVisitorVerificationSession({
+  id,
+  visitorId,
+  tempSessionId,
+  deviceBrand = 'Unknown Brand',
+  deviceModel = 'Unknown Model',
+  osName = 'Unknown OS',
+  browserName = 'Unknown Browser',
+  deviceType = 'Desktop',
+}) {
+  const now = Date.now();
+  const existing = db.prepare(`SELECT * FROM visitor_verifications WHERE temp_session_id = ?`).get(tempSessionId);
+  if (existing) {
+    db.prepare(`
+      UPDATE visitor_verifications
+      SET device_brand = COALESCE(NULLIF(?, 'Unknown Brand'), device_brand),
+          device_model = COALESCE(NULLIF(?, 'Unknown Model'), device_model),
+          os_name = COALESCE(NULLIF(?, 'Unknown OS'), os_name),
+          browser_name = COALESCE(NULLIF(?, 'Unknown Browser'), browser_name),
+          device_type = COALESCE(?, device_type),
+          updated_at = ?
+      WHERE temp_session_id = ?
+    `).run(deviceBrand, deviceModel, osName, browserName, deviceType, now, tempSessionId);
+    return mapVisitorVerificationRow(
+      db.prepare(`SELECT * FROM visitor_verifications WHERE temp_session_id = ?`).get(tempSessionId)
+    );
+  }
+
+  db.prepare(`
+    INSERT INTO visitor_verifications (
+      id, visitor_id, temp_session_id, photo_path, visit_at, updated_at,
+      verification_status, photo_status, registration_status,
+      linked_user_id, linked_username,
+      device_brand, device_model, os_name, browser_name, device_type
+    )
+    VALUES (?, ?, ?, NULL, ?, ?, 'pending', 'Pending', 'Not Registered', NULL, NULL, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    visitorId,
+    tempSessionId,
+    now,
+    now,
+    deviceBrand,
+    deviceModel,
+    osName,
+    browserName,
+    deviceType
+  );
+  return mapVisitorVerificationRow(
+    db.prepare(`SELECT * FROM visitor_verifications WHERE id = ?`).get(id)
+  );
+}
+
+export function getVisitorVerificationByTempSession(tempSessionId) {
+  return mapVisitorVerificationRow(
+    db.prepare(`SELECT * FROM visitor_verifications WHERE temp_session_id = ?`).get(tempSessionId)
+  );
+}
+
+export function getVisitorVerificationById(id) {
+  return mapVisitorVerificationRow(
+    db.prepare(`SELECT * FROM visitor_verifications WHERE id = ?`).get(id)
+  );
+}
+
+export function updateVisitorVerificationPhoto({
+  tempSessionId,
+  photoPath,
+  verificationStatus = 'photo_captured',
+  photoStatus = 'Photo Captured',
+}) {
+  const now = Date.now();
+  db.prepare(`
+    UPDATE visitor_verifications
+    SET photo_path = ?,
+        verification_status = ?,
+        photo_status = ?,
+        updated_at = ?
+    WHERE temp_session_id = ? AND registration_status = 'Not Registered'
+  `).run(photoPath, verificationStatus, photoStatus, now, tempSessionId);
+  return getVisitorVerificationByTempSession(tempSessionId);
+}
+
+export function updateVisitorVerificationStatus({
+  tempSessionId,
+  verificationStatus,
+  photoStatus,
+  clearPhoto = true,
+}) {
+  const now = Date.now();
+  if (clearPhoto) {
+    db.prepare(`
+      UPDATE visitor_verifications
+      SET photo_path = NULL,
+          verification_status = ?,
+          photo_status = ?,
+          updated_at = ?
+      WHERE temp_session_id = ? AND registration_status = 'Not Registered'
+    `).run(verificationStatus, photoStatus, now, tempSessionId);
+  } else {
+    db.prepare(`
+      UPDATE visitor_verifications
+      SET verification_status = ?,
+          photo_status = ?,
+          updated_at = ?
+      WHERE temp_session_id = ? AND registration_status = 'Not Registered'
+    `).run(verificationStatus, photoStatus, now, tempSessionId);
+  }
+  return getVisitorVerificationByTempSession(tempSessionId);
+}
+
+export function linkVisitorVerificationToUser({ tempSessionId, userId, username }) {
+  const existing = db.prepare(`SELECT * FROM visitor_verifications WHERE temp_session_id = ?`).get(tempSessionId);
+  if (!existing || (existing.linked_user_id && existing.linked_user_id !== userId)) {
+    return null;
+  }
+  const now = Date.now();
+  db.prepare(`
+    UPDATE visitor_verifications
+    SET registration_status = 'Registered',
+        linked_user_id = ?,
+        linked_username = ?,
+        updated_at = ?
+    WHERE temp_session_id = ?
+  `).run(userId, username, now, tempSessionId);
+  return getVisitorVerificationByTempSession(tempSessionId);
+}
+
+export function getVisitorVerificationAdminOverview() {
+  const rows = db.prepare(`SELECT * FROM visitor_verifications ORDER BY updated_at DESC`).all();
+  const mapped = rows.map(mapVisitorVerificationRow);
+  const unregistered = mapped.filter((r) => r.registrationStatus === 'Not Registered');
+  const registeredLinked = mapped.filter((r) => r.registrationStatus === 'Registered');
+  return {
+    unregistered,
+    registeredLinked,
+    all: mapped,
+    stats: {
+      totalVerifications: mapped.length,
+      unregisteredCount: unregistered.length,
+      unregisteredWithPhotoCount: unregistered.filter((r) => r.hasPhoto).length,
+      permissionDeniedCount: mapped.filter((r) => r.verificationStatus === 'permission_denied').length,
+      linkedRegisteredCount: registeredLinked.length,
+    },
+  };
+}
+
+export function deleteVisitorVerificationPhotoRecord(id) {
+  const existing = db.prepare(`SELECT * FROM visitor_verifications WHERE id = ?`).get(id);
+  if (!existing) return { deleted: false, photoPath: null };
+  db.prepare(`
+    UPDATE visitor_verifications
+    SET photo_path = NULL,
+        photo_status = 'Removed by Admin',
+        updated_at = ?
+    WHERE id = ?
+  `).run(Date.now(), id);
+  return { deleted: true, photoPath: existing.photo_path || null };
+}
+
+export function deleteVisitorVerificationRecord(id) {
+  const existing = db.prepare(`SELECT * FROM visitor_verifications WHERE id = ?`).get(id);
+  if (!existing) return { deleted: false, photoPath: null };
+  db.prepare(`UPDATE users SET linked_verification_id = NULL WHERE linked_verification_id = ?`).run(id);
+  const res = db.prepare(`DELETE FROM visitor_verifications WHERE id = ?`).run(id);
+  return { deleted: res.changes > 0, photoPath: existing.photo_path || null };
 }
 
 export default db;

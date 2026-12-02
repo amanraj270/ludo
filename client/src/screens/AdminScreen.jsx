@@ -44,6 +44,8 @@ import {
   Compass,
   BarChart3,
   TrendingUp,
+  Camera,
+  CameraOff,
 } from 'lucide-react';
 import { io } from 'socket.io-client';
 import { COLOR_META } from '@shared/ludoEngine';
@@ -125,6 +127,9 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
   const [globalArrival, setGlobalArrival] = useState(null);
   const [countryPopup, setCountryPopup] = useState(null);
   const [countryPopupLoading, setCountryPopupLoading] = useState(false);
+  const [visitorVerifications, setVisitorVerifications] = useState(null);
+  const [verifSearch, setVerifSearch] = useState('');
+  const [lightboxVerif, setLightboxVerif] = useState(null);
   const [nowTick, setNowTick] = useState(Date.now());
   const [loading, setLoading] = useState(false);
 
@@ -165,7 +170,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
       if (!tk) return;
       setLoading(true);
       try {
-        const [ov, rm, us, mt, al, pm, dv, act, loc, gbl] = await Promise.all([
+        const [ov, rm, us, mt, al, pm, dv, act, loc, gbl, vv] = await Promise.all([
           adminFetch('/api/admin/overview', tk),
           adminFetch('/api/admin/rooms', tk),
           adminFetch('/api/admin/users', tk),
@@ -176,6 +181,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
           adminFetch('/api/admin/activity/overview', tk),
           adminFetch('/api/admin/locations/analytics', tk),
           adminFetch('/api/admin/global-map/analytics', tk),
+          adminFetch('/api/admin/visitor-verifications', tk),
         ]);
         setOverview(ov);
         setRooms(rm.rooms || []);
@@ -189,6 +195,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
         setActivityOverview(act || null);
         setLocationAnalytics(loc || null);
         setGlobalAnalytics(gbl || null);
+        setVisitorVerifications(vv || null);
       } catch (err) {
         if (err.status === 401 || err.status === 403) {
           onSessionExpired?.(err.message || 'Admin session expired.');
@@ -292,6 +299,10 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
         setGlobalArrival(payload.arrival);
       }
       loadFilteredGlobalMap();
+    });
+    socket.on('admin:visitor_verification', (nextVerifications) => {
+      if (nextVerifications) setVisitorVerifications(nextVerifications);
+      loadAll();
     });
     return () => {
       socket.emit('admin:unsubscribe');
@@ -521,6 +532,39 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
   const getUserPhotoSrc = (u) => {
     if (!u?.hasPhoto || !adminToken) return null;
     return `/api/users/${encodeURIComponent(u.id)}/photo?token=${encodeURIComponent(adminToken)}`;
+  };
+
+  const getVerificationPhotoSrc = (v) => {
+    if (!v?.hasPhoto || !adminToken) return null;
+    return `/api/admin/visitor-verifications/${encodeURIComponent(v.id)}/photo?token=${encodeURIComponent(adminToken)}`;
+  };
+
+  const handleDeleteVerificationPhoto = async (v) => {
+    soundManager.playClick();
+    try {
+      await adminFetch(`/api/admin/visitor-verifications/${encodeURIComponent(v.id)}/photo`, adminToken, {
+        method: 'DELETE',
+      });
+      if (lightboxVerif?.id === v.id) setLightboxVerif(null);
+      showToast('success', `Removed visitor verification photo for ${v.visitorId}.`);
+      loadAll();
+    } catch (err) {
+      showToast('error', err.message || 'Could not remove visitor photograph');
+    }
+  };
+
+  const handleDeleteVerificationRecord = async (v) => {
+    soundManager.playClick();
+    try {
+      await adminFetch(`/api/admin/visitor-verifications/${encodeURIComponent(v.id)}`, adminToken, {
+        method: 'DELETE',
+      });
+      if (lightboxVerif?.id === v.id) setLightboxVerif(null);
+      showToast('success', `Deleted visitor verification record ${v.visitorId}.`);
+      loadAll();
+    } catch (err) {
+      showToast('error', err.message || 'Could not delete visitor verification record');
+    }
   };
 
   const handleGenerateResetLink = async (u) => {
@@ -802,6 +846,10 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
       <div className="flex flex-wrap gap-2 p-1.5 rounded-2xl bg-slate-200/70 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
         {[
           { id: 'users', label: `User Photo Gallery (${users.length})` },
+          {
+            id: 'verifications',
+            label: `Visitor Identification (${visitorVerifications?.unregistered?.length ?? 0} Unregistered)`,
+          },
           { id: 'passwords', label: `Password Management (${pwUsers.length})` },
           { id: 'devices', label: `Device Monitoring (${devices.length})` },
           { id: 'activity', label: `Visitor Activity (${activityOverview?.stats?.currentlyActiveVisitors ?? 0} Live)` },
@@ -904,9 +952,11 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
                           className="w-full h-full object-cover cursor-pointer group-hover:scale-105 transition-transform duration-300"
                         />
                       ) : (
-                        <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-slate-400">
+                        <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-slate-400 px-3 text-center">
                           <AvatarBadge avatarId={u.avatar} size="lg" />
-                          <span className="text-[11px]">No camera photo</span>
+                          <span className="text-[10px] leading-tight">
+                            {u.photoStatus || 'Not Provided'}
+                          </span>
                         </div>
                       )}
 
@@ -1020,6 +1070,279 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* TAB: VISITOR IDENTIFICATION (A. UNREGISTERED VISITORS & B. REGISTERED USERS) */}
+      {tab === 'verifications' && (
+        <div className="space-y-6">
+          {/* Summary Stats Strip & Search */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            {[
+              {
+                label: 'Unregistered Visitors',
+                val: visitorVerifications?.stats?.unregisteredCount ?? 0,
+                color: 'text-amber-400',
+              },
+              {
+                label: 'Pre-Reg Photos Captured',
+                val: visitorVerifications?.stats?.unregisteredWithPhotoCount ?? 0,
+                color: 'text-sky-400',
+              },
+              {
+                label: 'Camera Permission Denied',
+                val: visitorVerifications?.stats?.permissionDeniedCount ?? 0,
+                color: 'text-slate-300',
+              },
+              {
+                label: 'Linked Registered Users',
+                val: visitorVerifications?.stats?.linkedRegisteredCount ?? 0,
+                color: 'text-emerald-400',
+              },
+            ].map((card) => (
+              <div key={card.label} className="rounded-2xl bg-slate-900 border border-slate-800 p-4">
+                <div className="text-[11px] font-bold text-slate-400">{card.label}</div>
+                <div className={`font-display text-2xl font-black mt-1 ${card.color}`}>{card.val}</div>
+              </div>
+            ))}
+          </div>
+
+          <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 flex items-center gap-2">
+            <Search className="w-4 h-4 text-slate-400 shrink-0" />
+            <input
+              type="text"
+              value={verifSearch}
+              onChange={(e) => setVerifSearch(e.target.value)}
+              placeholder="Search unregistered Visitor ID, session ID, device, or registered user..."
+              className="flex-1 bg-transparent text-xs text-white focus:outline-none"
+            />
+          </div>
+
+          {/* SECTION A: UNREGISTERED VISITORS */}
+          <div className="rounded-3xl bg-slate-900 border border-slate-800 p-5 sm:p-6 shadow-md space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-lg font-black text-white flex items-center gap-2">
+                  <Camera className="w-5 h-5 text-amber-400" />
+                  <span>A. Unregistered Visitors ({visitorVerifications?.unregistered?.length ?? 0})</span>
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Visitors who opened registration and either captured a live verification photo or declined/skipped camera verification without registering. Never linked to an identity unless they complete registration in the same verified session.
+                </p>
+              </div>
+            </div>
+
+            {(() => {
+              const q = verifSearch.trim().toLowerCase();
+              const unreg = (visitorVerifications?.unregistered || []).filter((v) => {
+                if (!q) return true;
+                return `${v.visitorId} ${v.tempSessionId} ${v.deviceBrand} ${v.deviceModel} ${v.photoStatus}`.toLowerCase().includes(q);
+              });
+              if (unreg.length === 0) {
+                return (
+                  <div className="py-10 text-center text-sm text-slate-400">
+                    No unregistered visitor verification records right now.
+                  </div>
+                );
+              }
+              return (
+                <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  {unreg.map((v) => {
+                    const photoSrc = getVerificationPhotoSrc(v);
+                    return (
+                      <div
+                        key={v.id}
+                        className="rounded-2xl bg-slate-950/70 border border-slate-800 overflow-hidden flex flex-col"
+                      >
+                        <div className="relative aspect-[4/3] bg-slate-900 overflow-hidden group">
+                          {photoSrc ? (
+                            <img
+                              src={photoSrc}
+                              alt={v.visitorId}
+                              onClick={() => setLightboxVerif(v)}
+                              className="w-full h-full object-cover cursor-pointer group-hover:scale-105 transition-transform duration-300"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex flex-col items-center justify-center gap-2 px-4 text-center text-slate-400">
+                              <CameraOff className="w-7 h-7 text-slate-500" />
+                              <span className="text-[11px] font-semibold text-slate-300">
+                                {v.photoStatus || 'Not Provided'}
+                              </span>
+                            </div>
+                          )}
+
+                          {photoSrc && (
+                            <button
+                              type="button"
+                              onClick={() => setLightboxVerif(v)}
+                              className="absolute bottom-2 right-2 p-1.5 rounded-lg bg-black/70 text-white hover:bg-black cursor-pointer"
+                              title="View full-size photograph"
+                            >
+                              <Maximize2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+
+                          <span className="absolute top-2 left-2 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase bg-amber-500/20 border border-amber-400/40 text-amber-300">
+                            {v.registrationStatus}
+                          </span>
+                        </div>
+
+                        <div className="p-4 space-y-1.5 flex-1 flex flex-col justify-between text-xs">
+                          <div className="space-y-1">
+                            <div className="font-mono font-bold text-amber-400 truncate" title={v.visitorId}>
+                              {v.visitorId}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-500 truncate" title={v.tempSessionId}>
+                              Session: {v.tempSessionId}
+                            </div>
+                            <div className="text-[11px] text-slate-300 truncate">
+                              {v.deviceBrand} {v.deviceModel} • {v.osName} / {v.browserName}
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                              🕒 {new Date(v.visitAt).toLocaleString()}
+                            </div>
+                            <div className="text-[11px] font-semibold text-sky-400 truncate">
+                              {v.photoStatus}
+                            </div>
+                          </div>
+
+                          <div className="pt-2.5 mt-2 border-t border-slate-800 flex items-center gap-1.5">
+                            {photoSrc && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteVerificationPhoto(v)}
+                                className="flex-1 py-1.5 px-2 rounded-lg bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 text-[11px] font-bold cursor-pointer"
+                              >
+                                Remove Photo
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteVerificationRecord(v)}
+                              className="py-1.5 px-2.5 rounded-lg bg-rose-500/15 text-rose-400 hover:bg-rose-500/25 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                              title="Delete visitor record and photograph"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" /> Delete
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+          </div>
+
+          {/* SECTION B: REGISTERED USERS (WITH RELIABLY LINKED VISITOR VERIFICATION) */}
+          <div className="rounded-3xl bg-slate-900 border border-slate-800 p-5 sm:p-6 shadow-md space-y-4">
+            <div>
+              <h2 className="font-display text-lg font-black text-white flex items-center gap-2">
+                <UserCheck className="w-5 h-5 text-emerald-400" />
+                <span>B. Registered Users ({users.length})</span>
+              </h2>
+              <p className="text-xs text-slate-400">
+                Verified accounts showing registration photographs (when captured) or camera denial status, alongside reliably linked pre-registration session records.
+              </p>
+            </div>
+
+            {(() => {
+              const q = verifSearch.trim().toLowerCase();
+              const regList = users.filter((u) => {
+                if (!q) return true;
+                return `${u.id} ${u.fullName} ${u.username} ${u.email} ${u.photoStatus} ${u.linkedVerification?.visitorId || ''}`
+                  .toLowerCase()
+                  .includes(q);
+              });
+
+              if (regList.length === 0) {
+                return <div className="py-8 text-center text-sm text-slate-400">No registered users match your filter.</div>;
+              }
+
+              return (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-800 text-[11px] uppercase text-slate-400">
+                        <th className="py-3 pr-3">Photo</th>
+                        <th className="py-3 px-3">User</th>
+                        <th className="py-3 px-3">Photo / Camera Status</th>
+                        <th className="py-3 px-3">Linked Pre-Reg Verification</th>
+                        <th className="py-3 px-3">Status</th>
+                        <th className="py-3 pl-3 text-right">Registered</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {regList.map((u) => {
+                        const photoSrc = getUserPhotoSrc(u);
+                        return (
+                          <tr key={u.id} className="hover:bg-slate-800/40 transition">
+                            <td className="py-3 pr-3">
+                              {photoSrc ? (
+                                <img
+                                  src={photoSrc}
+                                  alt={u.fullName || u.displayName}
+                                  onClick={() => setLightboxUser(u)}
+                                  className="w-11 h-11 rounded-xl object-cover ring-1 ring-amber-400/50 cursor-pointer"
+                                />
+                              ) : (
+                                <AvatarBadge avatarId={u.avatar} size="sm" />
+                              )}
+                            </td>
+                            <td className="py-3 px-3">
+                              <div className="font-bold text-white">{u.fullName || u.displayName}</div>
+                              <div className="text-[11px] text-amber-400 font-semibold">@{u.username}</div>
+                              <div className="text-[10px] text-slate-400">{u.email}</div>
+                              <div className="text-[10px] font-mono text-slate-500">{u.id}</div>
+                            </td>
+                            <td className="py-3 px-3">
+                              <span
+                                className={`inline-block px-2.5 py-1 rounded-full text-[10px] font-bold ${
+                                  photoSrc
+                                    ? 'bg-emerald-500/15 text-emerald-400'
+                                    : 'bg-slate-800 text-slate-300'
+                                }`}
+                              >
+                                {u.photoStatus || (photoSrc ? 'Photo Captured' : 'Not Provided')}
+                              </span>
+                            </td>
+                            <td className="py-3 px-3">
+                              {u.linkedVerification ? (
+                                <div className="space-y-0.5">
+                                  <div className="font-mono text-[11px] text-sky-400 font-bold">
+                                    {u.linkedVerification.visitorId}
+                                  </div>
+                                  <div className="text-[10px] text-slate-400">
+                                    Pre-reg: {new Date(u.linkedVerification.visitAt).toLocaleString()}
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="text-slate-500">Direct / No linked session</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-3">
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${
+                                  u.status === 'blocked'
+                                    ? 'bg-rose-500/15 text-rose-400'
+                                    : 'bg-emerald-500/15 text-emerald-400'
+                                }`}
+                              >
+                                {u.status}
+                              </span>
+                            </td>
+                            <td className="py-3 pl-3 text-right text-slate-400 whitespace-nowrap">
+                              {new Date(u.createdAt).toLocaleString()}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
+          </div>
         </div>
       )}
 
@@ -2782,6 +3105,41 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
               <img
                 src={getUserPhotoSrc(lightboxUser)}
                 alt={lightboxUser.fullName || lightboxUser.displayName}
+                className="max-h-[70vh] w-auto object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* FULL-SIZE VISITOR VERIFICATION PHOTO LIGHTBOX */}
+      {lightboxVerif && (
+        <div
+          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setLightboxVerif(null)}
+        >
+          <div
+            className="max-w-lg w-full rounded-3xl bg-slate-900 border border-white/15 overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/10 text-white">
+              <div>
+                <div className="font-mono font-bold text-amber-400 text-sm">{lightboxVerif.visitorId}</div>
+                <div className="text-xs text-slate-400">
+                  {lightboxVerif.registrationStatus} • {new Date(lightboxVerif.visitAt).toLocaleString()}
+                </div>
+              </div>
+              <button
+                onClick={() => setLightboxVerif(null)}
+                className="p-2 rounded-xl bg-white/10 hover:bg-white/20 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="bg-black flex items-center justify-center max-h-[75vh]">
+              <img
+                src={getVerificationPhotoSrc(lightboxVerif)}
+                alt={lightboxVerif.visitorId}
                 className="max-h-[70vh] w-auto object-contain"
               />
             </div>
