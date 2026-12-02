@@ -3,6 +3,10 @@ import { LogIn, UserPlus, AlertCircle, Sparkles, Camera, KeyRound, CheckCircle2 
 import { useAuth } from '../context/AuthContext';
 import { AVATARS } from '../utils/avatars';
 import CameraCapture from '../components/CameraCapture';
+import LocationConsentBanner, {
+  clearStoredGpsSessionToken,
+  getStoredGpsSessionToken,
+} from '../components/LocationConsentBanner';
 import { detectDeviceInfo } from '../utils/deviceDetector';
 import { soundManager } from '../utils/soundManager';
 
@@ -46,6 +50,7 @@ export default function AuthScreen({ initialTab = 'login', resetToken = '', onCl
   const [photoUploadToken, setPhotoUploadToken] = useState('');
   const [uploadedPreview, setUploadedPreview] = useState('');
   const [verificationSessionToken, setVerificationSessionToken] = useState('');
+  const [gpsSessionToken, setGpsSessionToken] = useState(() => getStoredGpsSessionToken());
   const [cameraUploading, setCameraUploading] = useState(false);
   const [cameraTriggerKey, setCameraTriggerKey] = useState(0);
 
@@ -184,12 +189,14 @@ export default function AuthScreen({ initialTab = 'login', resetToken = '', onCl
         avatar,
         photoUploadToken: photoUploadToken || undefined,
         verificationSessionToken: verificationSessionToken || undefined,
+        gpsSessionToken: gpsSessionToken || getStoredGpsSessionToken() || undefined,
       });
       try {
         sessionStorage.removeItem(VERIF_SESSION_KEY);
       } catch {
         // ignore
       }
+      clearStoredGpsSessionToken();
       navigate('home');
     } catch (err) {
       setError(err.message || 'Registration failed.');
@@ -402,8 +409,8 @@ export default function AuthScreen({ initialTab = 'login', resetToken = '', onCl
             </>
           ) : (
             <div className="grid md:grid-cols-12 gap-6 items-start">
-              {/* Live Camera Column */}
-              <div className="md:col-span-5">
+              {/* Live Camera & Optional GPS Column */}
+              <div className="md:col-span-5 space-y-4">
                 <CameraCapture
                   active={tab === 'register'}
                   verificationSessionToken={verificationSessionToken}
@@ -421,6 +428,11 @@ export default function AuthScreen({ initialTab = 'login', resetToken = '', onCl
                     setUploadedPreview('');
                   }}
                   triggerRequestKey={cameraTriggerKey}
+                />
+
+                <LocationConsentBanner
+                  variant="card"
+                  onGpsToken={(tok) => setGpsSessionToken(tok)}
                 />
               </div>
 

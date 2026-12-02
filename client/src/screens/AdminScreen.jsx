@@ -46,12 +46,14 @@ import {
   TrendingUp,
   Camera,
   CameraOff,
+  Navigation,
 } from 'lucide-react';
 import { io } from 'socket.io-client';
 import { COLOR_META } from '@shared/ludoEngine';
 import AvatarBadge from '../components/AvatarBadge';
 import IndiaLocationMap from '../components/IndiaLocationMap';
 import GlobalWorldMap from '../components/GlobalWorldMap';
+import GpsPrecisionMap from '../components/GpsPrecisionMap';
 import { soundManager } from '../utils/soundManager';
 
 const PAGE_SIZE = 8;
@@ -130,6 +132,14 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
   const [visitorVerifications, setVisitorVerifications] = useState(null);
   const [verifSearch, setVerifSearch] = useState('');
   const [lightboxVerif, setLightboxVerif] = useState(null);
+  const [gpsAnalytics, setGpsAnalytics] = useState(null);
+  const [gpsPermFilter, setGpsPermFilter] = useState('all');
+  const [gpsCountryFilter, setGpsCountryFilter] = useState('all');
+  const [gpsStateFilter, setGpsStateFilter] = useState('all');
+  const [gpsSearch, setGpsSearch] = useState('');
+  const [gpsDetail, setGpsDetail] = useState(null);
+  const [gpsDetailLoading, setGpsDetailLoading] = useState(false);
+  const [focusedLandmarkId, setFocusedLandmarkId] = useState(null);
   const [nowTick, setNowTick] = useState(Date.now());
   const [loading, setLoading] = useState(false);
 
@@ -170,7 +180,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
       if (!tk) return;
       setLoading(true);
       try {
-        const [ov, rm, us, mt, al, pm, dv, act, loc, gbl, vv] = await Promise.all([
+        const [ov, rm, us, mt, al, pm, dv, act, loc, gbl, vv, gps] = await Promise.all([
           adminFetch('/api/admin/overview', tk),
           adminFetch('/api/admin/rooms', tk),
           adminFetch('/api/admin/users', tk),
@@ -182,6 +192,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
           adminFetch('/api/admin/locations/analytics', tk),
           adminFetch('/api/admin/global-map/analytics', tk),
           adminFetch('/api/admin/visitor-verifications', tk),
+          adminFetch('/api/admin/gps-locations', tk),
         ]);
         setOverview(ov);
         setRooms(rm.rooms || []);
@@ -196,6 +207,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
         setLocationAnalytics(loc || null);
         setGlobalAnalytics(gbl || null);
         setVisitorVerifications(vv || null);
+        setGpsAnalytics(gps || null);
       } catch (err) {
         if (err.status === 401 || err.status === 403) {
           onSessionExpired?.(err.message || 'Admin session expired.');
@@ -276,6 +288,28 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
     }
   }, [adminToken, loadFilteredGlobalMap]);
 
+  const loadFilteredGps = useCallback(async () => {
+    if (!adminToken) return;
+    try {
+      const qs = new URLSearchParams({
+        permission: gpsPermFilter,
+        country: gpsCountryFilter,
+        state: gpsStateFilter,
+        search: gpsSearch,
+      }).toString();
+      const gps = await adminFetch(`/api/admin/gps-locations?${qs}`, adminToken);
+      setGpsAnalytics(gps);
+    } catch {
+      // ignore transient errors
+    }
+  }, [adminToken, gpsPermFilter, gpsCountryFilter, gpsStateFilter, gpsSearch]);
+
+  useEffect(() => {
+    if (adminToken) {
+      loadFilteredGps();
+    }
+  }, [adminToken, loadFilteredGps]);
+
   // Real-time Socket.IO subscription for live visitor activity, India location, & 3D World Map
   useEffect(() => {
     if (!adminToken) return;
@@ -304,11 +338,42 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
       if (nextVerifications) setVisitorVerifications(nextVerifications);
       loadAll();
     });
+    socket.on('admin:gps_location', () => {
+      loadFilteredGps();
+    });
     return () => {
       socket.emit('admin:unsubscribe');
       socket.disconnect();
     };
-  }, [adminToken, loadFilteredLocations, loadFilteredGlobalMap]);
+  }, [adminToken, loadFilteredLocations, loadFilteredGlobalMap, loadFilteredGps]);
+
+  const handleOpenGpsDetail = async (visitorId) => {
+    soundManager.playClick();
+    setFocusedLandmarkId(null);
+    setGpsDetailLoading(true);
+    try {
+      const data = await adminFetch(`/api/admin/gps-locations/${encodeURIComponent(visitorId)}`, adminToken);
+      setGpsDetail(data);
+    } catch (err) {
+      showToast('error', err.message || 'Could not load visitor GPS details');
+    } finally {
+      setGpsDetailLoading(false);
+    }
+  };
+
+  const handleDeleteGpsVisitor = async (visitorId) => {
+    soundManager.playClick();
+    try {
+      await adminFetch(`/api/admin/gps-locations/${encodeURIComponent(visitorId)}`, adminToken, {
+        method: 'DELETE',
+      });
+      if (gpsDetail?.profile?.visitorId === visitorId) setGpsDetail(null);
+      showToast('success', `Deleted GPS location data & history for ${visitorId}.`);
+      loadFilteredGps();
+    } catch (err) {
+      showToast('error', err.message || 'Could not delete GPS location record');
+    }
+  };
 
   const handleOpenCountryPopup = async (countryName) => {
     if (!countryName) return;
@@ -855,6 +920,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
           { id: 'activity', label: `Visitor Activity (${activityOverview?.stats?.currentlyActiveVisitors ?? 0} Live)` },
           { id: 'locations', label: `India & State Map (${locationAnalytics?.stats?.totalVisitors ?? 0})` },
           { id: 'world', label: `Global 3D Map (${globalAnalytics?.stats?.totalCountriesReached ?? 0} Countries)` },
+          { id: 'gps', label: `GPS & Nearby Places (${gpsAnalytics?.stats?.consentedSharedCount ?? 0})` },
           { id: 'rooms', label: `Live Rooms (${rooms.length})` },
           { id: 'matches', label: `Match Logs (${matches.length})` },
           { id: 'audit', label: `Registration & Audit Logs (${auditLogs.length})` },
@@ -2808,6 +2874,221 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
         </div>
       )}
 
+      {/* TAB: GPS LOCATION & NEARBY PLACES MONITORING */}
+      {tab === 'gps' && gpsAnalytics && (
+        <div className="space-y-6">
+          {/* Consent & Honesty Privacy Banner */}
+          <div className="rounded-2xl bg-sky-500/10 border border-sky-500/30 p-3.5 text-xs text-sky-200 flex items-start gap-2.5">
+            <Navigation className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+            <div>
+              <strong>Consented Precision GPS & OpenStreetMap Verification:</strong> Coordinates and 500-metre landmarks are collected strictly when a visitor clicks <em>Share My Location</em>. Accuracy quality is reported transparently; coarse readings are never labeled exact.
+            </div>
+          </div>
+
+          {/* 6 KPI Cards */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+            {[
+              { label: 'Tracked Consent Checks', val: gpsAnalytics.stats.totalTrackedVisitors, color: 'text-white' },
+              { label: 'GPS Shared', val: gpsAnalytics.stats.consentedSharedCount, color: 'text-emerald-400' },
+              { label: 'Location Not Shared', val: gpsAnalytics.stats.deniedCount, color: 'text-slate-300' },
+              { label: 'With <=500m Landmarks', val: gpsAnalytics.stats.nearbyLandmarkCount, color: 'text-amber-400' },
+              { label: 'Countries (GPS)', val: gpsAnalytics.stats.countriesCount, color: 'text-sky-400' },
+              { label: 'States (GPS)', val: gpsAnalytics.stats.statesCount, color: 'text-cyan-400' },
+            ].map((card) => (
+              <div key={card.label} className="rounded-2xl bg-slate-900 border border-slate-800 p-4">
+                <div className="text-[11px] font-bold text-slate-400">{card.label}</div>
+                <div className={`font-display text-2xl font-black mt-1 ${card.color}`}>{card.val}</div>
+              </div>
+            ))}
+          </div>
+
+          {/* Filter Strip */}
+          <div className="rounded-3xl bg-slate-900 border border-slate-800 p-4 flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 min-w-[210px] flex-1">
+              <Search className="w-4 h-4 text-slate-400 shrink-0" />
+              <input
+                type="text"
+                value={gpsSearch}
+                onChange={(e) => setGpsSearch(e.target.value)}
+                placeholder="Search Visitor ID, Username, Area, District, Landmark..."
+                className="flex-1 bg-transparent text-xs text-white focus:outline-none"
+              />
+            </div>
+
+            <select
+              value={gpsPermFilter}
+              onChange={(e) => setGpsPermFilter(e.target.value)}
+              className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-semibold text-white"
+            >
+              <option value="all">All Permission States</option>
+              <option value="Shared">Shared GPS Only</option>
+              <option value="Location Not Shared">Location Not Shared</option>
+            </select>
+
+            <select
+              value={gpsCountryFilter}
+              onChange={(e) => {
+                setGpsCountryFilter(e.target.value);
+                setGpsStateFilter('all');
+              }}
+              className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-semibold text-white"
+            >
+              <option value="all">All Countries</option>
+              {gpsAnalytics.filterOptions.countries.map((c) => (
+                <option key={c} value={c}>{c}</option>
+              ))}
+            </select>
+
+            <select
+              value={gpsStateFilter}
+              onChange={(e) => setGpsStateFilter(e.target.value)}
+              className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-semibold text-white"
+            >
+              <option value="all">All States</option>
+              {gpsAnalytics.filterOptions.states.map((s) => (
+                <option key={s} value={s}>{s}</option>
+              ))}
+            </select>
+          </div>
+
+          {/* Main GPS Monitoring Table */}
+          <div className="rounded-3xl bg-slate-900 border border-slate-800 p-5 sm:p-6 shadow-md space-y-4">
+            <div>
+              <h2 className="font-display text-lg font-black text-white">
+                GPS Location & Nearby Places Monitoring
+              </h2>
+              <p className="text-xs text-slate-400">
+                Click any row to open the interactive Leaflet 500-metre map, nearby landmarks list, and complete GPS update history.
+              </p>
+            </div>
+
+            {gpsAnalytics.visitors.length === 0 ? (
+              <div className="py-10 text-center text-sm text-slate-400">
+                No consented or declined GPS records match the selected filters.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-[11px] uppercase text-slate-400">
+                      <th className="py-3 pr-3">Visitor / User</th>
+                      <th className="py-3 px-3">Coordinates & Accuracy</th>
+                      <th className="py-3 px-3">Country / State / District</th>
+                      <th className="py-3 px-3">City & Exact Area</th>
+                      <th className="py-3 px-3">Nearest Landmark (&lt;=500m)</th>
+                      <th className="py-3 px-3">Permission & Time</th>
+                      <th className="py-3 pl-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {gpsAnalytics.visitors.map((v) => {
+                      const shared = v.permissionStatus === 'Shared';
+                      return (
+                        <tr
+                          key={v.visitorId}
+                          onClick={() => handleOpenGpsDetail(v.visitorId)}
+                          className="hover:bg-slate-800/50 cursor-pointer transition"
+                        >
+                          <td className="py-3.5 pr-3">
+                            <div className="font-mono font-bold text-amber-400">{v.visitorId}</div>
+                            <div className="text-[11px] font-semibold mt-0.5">
+                              {v.username ? (
+                                <span className="text-emerald-400">@{v.username}</span>
+                              ) : (
+                                <span className="text-slate-400">Guest</span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3.5 px-3">
+                            {shared && v.latitude !== null && v.longitude !== null ? (
+                              <>
+                                <div className="font-mono font-bold text-white">
+                                  {v.latitude.toFixed(5)}, {v.longitude.toFixed(5)}
+                                </div>
+                                <div className="text-[10px] text-sky-300 mt-0.5">
+                                  {v.accuracyMeters !== null ? `±${v.accuracyMeters} m` : 'Unreported'} • {v.accuracyQuality}
+                                </div>
+                              </>
+                            ) : (
+                              <span className="text-slate-500">—</span>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-3">
+                            {shared ? (
+                              <>
+                                <div className="font-semibold text-white">{v.country}</div>
+                                <div className="text-[11px] text-sky-400">
+                                  {v.state}{v.district ? ` • ${v.district}` : ''}
+                                </div>
+                              </>
+                            ) : (
+                              <span className="text-slate-500">—</span>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-3">
+                            {shared ? (
+                              <>
+                                <div className="font-semibold text-slate-200">{v.city}</div>
+                                <div className="text-[11px] text-amber-300 truncate max-w-[180px]">
+                                  {v.exactAreaName || 'Area unavailable'}
+                                </div>
+                              </>
+                            ) : (
+                              <span className="text-slate-500">—</span>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-3">
+                            {shared && v.nearestLandmarkName ? (
+                              <>
+                                <div className="font-bold text-emerald-300 truncate max-w-[200px]">
+                                  {v.nearestLandmarkName}
+                                </div>
+                                <div className="text-[10px] text-slate-400">
+                                  {v.nearestLandmarkCategory} • <strong className="text-white">{v.nearestLandmarkDistanceMeters} m</strong>
+                                </div>
+                              </>
+                            ) : (
+                              <span className="text-slate-500">{shared ? 'None within 500m' : '—'}</span>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-3 whitespace-nowrap">
+                            <span
+                              className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
+                                shared
+                                  ? 'bg-emerald-500/15 text-emerald-400'
+                                  : 'bg-slate-800 text-slate-300'
+                              }`}
+                            >
+                              {v.permissionStatus}
+                            </span>
+                            <div className="text-[10px] text-slate-400 mt-1">
+                              {new Date(v.collectedAt).toLocaleString()}
+                            </div>
+                          </td>
+                          <td className="py-3.5 pl-3 text-right">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDeleteGpsVisitor(v.visitorId);
+                              }}
+                              className="p-2 rounded-lg bg-rose-500/15 text-rose-400 hover:bg-rose-500/25 cursor-pointer"
+                              title="Delete GPS data & history"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* TAB 2: LIVE ROOMS */}
       {tab === 'rooms' && (
         <div className="space-y-4">
@@ -3902,6 +4183,206 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
                     >
                       Filter Dashboard to {countryPopup.countryName}
                     </button>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* PRECISE GPS MAP, 500M LANDMARKS & HISTORY MODAL */}
+      {(gpsDetail || gpsDetailLoading) && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => !gpsDetailLoading && setGpsDetail(null)}
+        >
+          <div
+            className="max-w-4xl w-full max-h-[92vh] overflow-y-auto rounded-3xl bg-slate-900 border border-slate-800 p-6 shadow-2xl space-y-5 text-white"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {gpsDetailLoading && !gpsDetail ? (
+              <div className="py-12 text-center text-sm text-slate-400">Loading GPS & 500m landmark report...</div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-extrabold uppercase tracking-wider text-emerald-400">
+                      {gpsDetail.profile.permissionStatus} • {gpsDetail.profile.totalShares} consented share{gpsDetail.profile.totalShares === 1 ? '' : 's'}
+                    </div>
+                    <h3 className="font-display text-xl font-black mt-0.5">
+                      {gpsDetail.profile.username ? `@${gpsDetail.profile.username}` : 'Guest Visitor'}{' '}
+                      <span className="font-mono text-sm text-amber-400">({gpsDetail.profile.visitorId})</span>
+                    </h3>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteGpsVisitor(gpsDetail.profile.visitorId)}
+                      className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-xs font-bold cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Delete GPS History
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGpsDetail(null)}
+                      className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Interactive Leaflet Map (500m Radius + Landmarks) */}
+                <GpsPrecisionMap
+                  latitude={gpsDetail.profile.latitude}
+                  longitude={gpsDetail.profile.longitude}
+                  accuracyMeters={gpsDetail.profile.accuracyMeters}
+                  accuracyQuality={gpsDetail.profile.accuracyQuality}
+                  exactAreaName={gpsDetail.profile.exactAreaName}
+                  city={gpsDetail.profile.city}
+                  nearbyPlaces={gpsDetail.profile.nearbyPlaces}
+                  focusedPlaceId={focusedLandmarkId}
+                  onSelectPlace={(p) => setFocusedLandmarkId(p.id)}
+                />
+
+                {/* Full Address & GPS Metadata Grid */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs bg-slate-950/70 p-4 rounded-2xl border border-slate-800">
+                  <div>
+                    <div className="text-slate-400">Country</div>
+                    <div className="font-bold text-white mt-0.5">{gpsDetail.profile.country}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">State</div>
+                    <div className="font-bold text-sky-400 mt-0.5">{gpsDetail.profile.state}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">District</div>
+                    <div className="font-bold text-white mt-0.5">{gpsDetail.profile.district || '—'}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">City</div>
+                    <div className="font-bold text-white mt-0.5">{gpsDetail.profile.city}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">Locality / Sub-Locality</div>
+                    <div className="font-bold text-slate-200 mt-0.5">
+                      {[gpsDetail.profile.locality, gpsDetail.profile.subLocality].filter(Boolean).join(' / ') || '—'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">Neighbourhood</div>
+                    <div className="font-bold text-slate-200 mt-0.5">{gpsDetail.profile.neighbourhood || '—'}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">Road / Street</div>
+                    <div className="font-bold text-slate-200 mt-0.5">{gpsDetail.profile.road || '—'}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">PIN Code</div>
+                    <div className="font-mono font-bold text-amber-300 mt-0.5">{gpsDetail.profile.pinCode || '—'}</div>
+                  </div>
+                  <div className="col-span-2">
+                    <div className="text-slate-400">Exact Identifiable Area</div>
+                    <div className="font-bold text-emerald-300 mt-0.5">{gpsDetail.profile.exactAreaName || 'Unavailable'}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">GPS Accuracy & Altitude</div>
+                    <div className="font-bold text-cyan-300 mt-0.5">
+                      {gpsDetail.profile.accuracyMeters !== null ? `±${gpsDetail.profile.accuracyMeters} m` : 'Unreported'}
+                      {gpsDetail.profile.altitude !== null ? ` • Alt ${gpsDetail.profile.altitude} m` : ''}
+                    </div>
+                    <div className="text-[10px] text-slate-400">{gpsDetail.profile.accuracyQuality}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-400">Device GPS Timestamp</div>
+                    <div className="font-semibold text-slate-200 mt-0.5">
+                      {gpsDetail.profile.deviceTimestamp
+                        ? new Date(gpsDetail.profile.deviceTimestamp).toLocaleString()
+                        : new Date(gpsDetail.profile.collectedAt).toLocaleString()}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Nearby Landmarks Within 500m & First vs Latest History */}
+                <div className="grid md:grid-cols-2 gap-4">
+                  <div className="p-4 rounded-2xl bg-slate-950/60 border border-slate-800 space-y-2.5">
+                    <div className="text-xs font-extrabold uppercase tracking-wider text-amber-400">
+                      Nearby Landmarks Within 500m ({gpsDetail.profile.nearbyPlaces.length})
+                    </div>
+                    {gpsDetail.profile.nearbyPlaces.length === 0 ? (
+                      <div className="text-xs text-slate-400 py-3">
+                        No named public landmarks within 500m found in OpenStreetMap for these coordinates.
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1 text-xs">
+                        {gpsDetail.profile.nearbyPlaces.map((p, idx) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => setFocusedLandmarkId(p.id)}
+                            className={`w-full text-left p-2.5 rounded-xl border transition cursor-pointer ${
+                              focusedLandmarkId === p.id
+                                ? 'bg-amber-500/15 border-amber-500/50'
+                                : 'bg-slate-900 border-slate-800 hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-white">
+                                {idx === 0 ? '★ ' : ''}{p.name}
+                              </span>
+                              <span className="font-mono font-bold text-emerald-400 shrink-0">{p.distanceMeters} m</span>
+                            </div>
+                            <div className="text-[10px] text-sky-400 font-semibold">{p.category}</div>
+                            {p.address && <div className="text-[10px] text-slate-400 truncate">{p.address}</div>}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="p-4 rounded-2xl bg-slate-950/60 border border-slate-800 space-y-2.5">
+                    <div className="text-xs font-extrabold uppercase tracking-wider text-sky-400">
+                      Location History & Comparison ({gpsDetail.history.length})
+                    </div>
+                    {gpsDetail.profile.firstSharedAt && gpsDetail.profile.firstLatitude !== null && (
+                      <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 text-[11px] space-y-1">
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">First Shared:</span>
+                          <span className="font-mono text-slate-200">
+                            {gpsDetail.profile.firstLatitude.toFixed(5)}, {gpsDetail.profile.firstLongitude.toFixed(5)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Latest Shared:</span>
+                          <span className="font-mono text-emerald-400">
+                            {gpsDetail.profile.latitude?.toFixed(5)}, {gpsDetail.profile.longitude?.toFixed(5)}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                    <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1 text-xs">
+                      {gpsDetail.history.map((h) => (
+                        <div key={h.id} className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 space-y-0.5">
+                          <div className="flex justify-between">
+                            <span className="font-bold text-white">
+                              {h.exactAreaName || h.city || 'Unknown Area'}
+                            </span>
+                            <span className="font-mono text-amber-400">
+                              {h.accuracyMeters !== null ? `±${h.accuracyMeters}m` : ''}
+                            </span>
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-400">
+                            {h.latitude?.toFixed(5)}, {h.longitude?.toFixed(5)}
+                            {h.nearestLandmarkName ? ` • Near ${h.nearestLandmarkName} (${h.nearestLandmarkDistanceMeters}m)` : ''}
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            {new Date(h.collectedAt).toLocaleString()}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 </div>
               </>

@@ -2,8 +2,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { io } from '../client/node_modules/socket.io-client/build/esm/index.js';
-import { clearLoginAttempts, saveCachedGeoByIpHash } from '../server/db.js';
+import {
+  clearLoginAttempts,
+  saveCachedGeoByIpHash,
+  saveCachedGpsEnrichment,
+} from '../server/db.js';
 import { hashIpAddress, normalizeIndianStateName } from '../server/geoService.js';
+import { formatGpsCacheCell } from '../server/gpsService.js';
 
 const PORT = 3199;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -1237,6 +1242,187 @@ async function run() {
     );
     assert.equal(delRecRes.status, 200);
     console.log('✓ Smart optional camera verification, Unregistered Visitors, session linking, and Admin controls verified');
+
+    // Precise Visitor GPS Location, 500m Nearby Landmarks, History & Privacy Controls
+    const gpsLat1 = 20.2961;
+    const gpsLon1 = 85.8245;
+    const gpsLat2 = 20.2974;
+    const gpsLon2 = 85.8251;
+
+    saveCachedGpsEnrichment(
+      formatGpsCacheCell(gpsLat1, gpsLon1),
+      {
+        country: 'India',
+        countryCode: 'IN',
+        state: 'Odisha',
+        district: 'Khordha',
+        city: 'Bhubaneswar',
+        locality: 'Saheed Nagar',
+        subLocality: 'Unit IX',
+        neighbourhood: 'Master Canteen Square',
+        road: 'Janpath Road',
+        pinCode: '751007',
+        exactAreaName: 'Master Canteen Square',
+        displayName: 'Master Canteen Square, Saheed Nagar, Bhubaneswar, Odisha 751007, India',
+      },
+      [
+        {
+          id: 'node-101',
+          name: 'Master Canteen Railway Station',
+          category: 'Railway Station',
+          distanceMeters: 145.2,
+          address: 'Station Square, Bhubaneswar',
+          latitude: 20.2972,
+          longitude: 85.8249,
+        },
+        {
+          id: 'way-102',
+          name: 'Kalinga Hospital Clinic',
+          category: 'Hospital',
+          distanceMeters: 310.5,
+          address: 'Janpath Rd, Bhubaneswar',
+          latitude: 20.2981,
+          longitude: 85.8262,
+        },
+      ]
+    );
+    saveCachedGpsEnrichment(
+      formatGpsCacheCell(gpsLat2, gpsLon2),
+      {
+        country: 'India',
+        countryCode: 'IN',
+        state: 'Odisha',
+        district: 'Khordha',
+        city: 'Bhubaneswar',
+        locality: 'Vani Vihar',
+        subLocality: 'Utkal Campus',
+        neighbourhood: '',
+        road: 'NH-16',
+        pinCode: '751004',
+        exactAreaName: 'Utkal Campus',
+        displayName: 'Utkal Campus, Vani Vihar, Bhubaneswar, Odisha',
+      },
+      [
+        {
+          id: 'way-201',
+          name: 'Utkal University',
+          category: 'University',
+          distanceMeters: 190.4,
+          address: 'Vani Vihar, Bhubaneswar',
+          latitude: 20.2989,
+          longitude: 85.8258,
+        },
+      ]
+    );
+
+    const gpsSocketPromise = new Promise((resolve) => {
+      const onGps = (payload) => {
+        if (payload?.visitors?.some((v) => v.visitorId === `vis-${uniq}-gps1` && v.permissionStatus === 'Shared')) {
+          adminMonitorSocket.off('admin:gps_location', onGps);
+          resolve(payload);
+        }
+      };
+      adminMonitorSocket.on('admin:gps_location', onGps);
+    });
+
+    const gpsVisId = `vis-${uniq}-gps1`;
+    const gpsReport1Res = await fetch(`${BASE}/api/gps-location/report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        visitorId: gpsVisId,
+        latitude: gpsLat1,
+        longitude: gpsLon1,
+        accuracy: 16.4,
+        altitude: 45.2,
+        timestamp: Date.now() - 5000,
+      }),
+    });
+    assert.equal(gpsReport1Res.status, 201);
+    const gpsReport1Json = await gpsReport1Res.json();
+    assert.equal(gpsReport1Json.permissionStatus, 'Shared');
+    assert.equal(gpsReport1Json.accuracyQuality, 'High Accuracy GPS');
+    assert.equal(gpsReport1Json.exactAreaName, 'Master Canteen Square');
+    assert.equal(gpsReport1Json.nearestLandmark.name, 'Master Canteen Railway Station');
+    assert.ok(gpsReport1Json.gpsSessionToken);
+
+    await gpsSocketPromise;
+
+    // Second consented share updates latest & preserves first for history comparison
+    const gpsReport2Res = await fetch(`${BASE}/api/gps-location/report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        visitorId: gpsVisId,
+        latitude: gpsLat2,
+        longitude: gpsLon2,
+        accuracy: 850, // intentionally coarse reading
+        timestamp: Date.now(),
+      }),
+    });
+    assert.equal(gpsReport2Res.status, 201);
+    const gpsReport2Json = await gpsReport2Res.json();
+    assert.ok(gpsReport2Json.accuracyQuality.includes('Poor Accuracy'));
+
+    // Linking consented GPS session on registration attaches username securely
+    const gpsRegRes = await fetch(`${BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'GPS Consented Player',
+        username: `gpsuser_${uniq}`,
+        email: `gpsuser_${uniq}@example.com`,
+        mobile: '+91 9833344455',
+        password: 'password123',
+        confirmPassword: 'password123',
+        gpsSessionToken: gpsReport2Json.gpsSessionToken,
+      }),
+    });
+    assert.equal(gpsRegRes.status, 201);
+
+    // Denied visitor reports "Location Not Shared" without blocking gameplay/registration
+    const gpsDeniedVisId = `vis-${uniq}-gpsdenied`;
+    const gpsDeniedRes = await fetch(`${BASE}/api/gps-location/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visitorId: gpsDeniedVisId, status: 'denied' }),
+    });
+    assert.equal(gpsDeniedRes.status, 200);
+    const gpsDeniedJson = await gpsDeniedRes.json();
+    assert.equal(gpsDeniedJson.permissionStatus, 'Location Not Shared');
+
+    // Non-admin blocked from viewing Admin GPS data (403)
+    const nonAdminGpsRes = await fetch(`${BASE}/api/admin/gps-locations`, {
+      headers: { Authorization: `Bearer ${freshUserAuth.token}` },
+    });
+    assert.equal(nonAdminGpsRes.status, 403);
+
+    // Admin inspects overview & individual visitor history comparison (first vs latest)
+    const adminGpsRes = await fetch(`${BASE}/api/admin/gps-locations`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(adminGpsRes.status, 200);
+    const adminGpsJson = await adminGpsRes.json();
+    assert.ok(adminGpsJson.visitors.some((v) => v.visitorId === gpsVisId && v.username === `gpsuser_${uniq}`));
+    assert.ok(adminGpsJson.visitors.some((v) => v.visitorId === gpsDeniedVisId && v.permissionStatus === 'Location Not Shared'));
+
+    const gpsDetailRes = await fetch(`${BASE}/api/admin/gps-locations/${encodeURIComponent(gpsVisId)}`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(gpsDetailRes.status, 200);
+    const gpsDetailJson = await gpsDetailRes.json();
+    assert.equal(gpsDetailJson.profile.firstLatitude, gpsLat1);
+    assert.equal(gpsDetailJson.profile.latitude, gpsLat2);
+    assert.equal(gpsDetailJson.profile.nearestLandmarkName, 'Utkal University');
+    assert.equal(gpsDetailJson.history.length, 2);
+
+    // Admin deletion control cleans profile and history
+    const delGpsRes = await fetch(`${BASE}/api/admin/gps-locations/${encodeURIComponent(gpsDeniedVisId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(delGpsRes.status, 200);
+    console.log('✓ Consented GPS tracking, Nominatim/Overpass 500m landmarks, accuracy honesty, history comparison, and Admin deletion verified');
 
     adminMonitorSocket.disconnect();
     console.log('✓ Visitor duration tracking, active/inactive split, page breakdown, and Admin Socket.IO monitoring verified');

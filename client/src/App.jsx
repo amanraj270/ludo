@@ -17,6 +17,7 @@ import HistoryScreen from './screens/HistoryScreen';
 import SettingsScreen from './screens/SettingsScreen';
 import AdminLoginScreen from './screens/AdminLoginScreen';
 import AdminScreen from './screens/AdminScreen';
+import LocationConsentBanner from './components/LocationConsentBanner';
 import { Megaphone, X, KeyRound, AlertCircle } from 'lucide-react';
 import { detectDeviceInfo } from './utils/deviceDetector';
 import { activityTracker } from './utils/activityTracker';
@@ -456,6 +457,10 @@ function AppShell({ onOpenAdmin }) {
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors duration-200 flex flex-col">
       <Navbar screen={screen} navigate={navigate} />
+
+      {!(screen === 'auth' && authTab === 'register') && (
+        <LocationConsentBanner variant="banner" authToken={authToken || ''} />
+      )}
 
       {announcement && (
         <div className="bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 text-slate-950 px-4 py-2.5 text-xs sm:text-sm font-extrabold flex items-center justify-center gap-3 shadow-md">

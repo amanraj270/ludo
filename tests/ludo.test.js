@@ -9,6 +9,12 @@ import {
   chooseAIMove,
   getTrackIndex,
 } from '../shared/ludoEngine.js';
+import {
+  calculateHaversineDistanceMeters,
+  classifyGpsAccuracy,
+  parseNominatimResponse,
+  parseOverpassElements,
+} from '../server/gpsService.js';
 
 test('Main track has exactly 52 unique cells and 8 safe zones', () => {
   assert.equal(MAIN_TRACK.length, 52);
@@ -145,4 +151,48 @@ test('Hard AI prefers capturing opponent or reaching home', () => {
   const res = applyDiceRoll(state, 1, 4);
   const chosen = chooseAIMove(res.state, 1);
   assert.equal(chosen, 1);
+});
+
+test('GPS distance, accuracy honesty classification, Nominatim, and Overpass 500m filtering', () => {
+  const dist = calculateHaversineDistanceMeters(20.2961, 85.8245, 20.2975, 85.8245);
+  assert.ok(dist > 140 && dist < 170);
+
+  assert.equal(classifyGpsAccuracy(12), 'High Accuracy GPS');
+  assert.ok(classifyGpsAccuracy(1200).includes('Poor Accuracy'));
+
+  const parsedNom = parseNominatimResponse({
+    display_name: 'Saheed Nagar, Bhubaneswar, Odisha, India',
+    address: {
+      country: 'India',
+      country_code: 'in',
+      state: 'Odisha',
+      state_district: 'Khordha',
+      city: 'Bhubaneswar',
+      suburb: 'Saheed Nagar',
+      road: 'Janpath Road',
+      postcode: '751007',
+    },
+  });
+  assert.equal(parsedNom.country, 'India');
+  assert.equal(parsedNom.district, 'Khordha');
+  assert.equal(parsedNom.exactAreaName, 'Saheed Nagar');
+  assert.equal(parsedNom.pinCode, '751007');
+
+  const places = parseOverpassElements(
+    [
+      { type: 'node', id: 1, lat: 20.2962, lon: 85.8245, tags: { amenity: 'hospital' } }, // unnamed -> excluded!
+      { type: 'node', id: 2, lat: 20.2979, lon: 85.8245, tags: { amenity: 'school', name: 'Unit 9 High School' } },
+      { type: 'way', id: 3, center: { lat: 20.2965, lon: 85.8245 }, tags: { amenity: 'place_of_worship', religion: 'hindu', name: 'Ram Mandir' } },
+      { type: 'node', id: 4, lat: 20.305, lon: 85.8245, tags: { tourism: 'hotel', name: 'Far Hotel Outside 500m' } }, // > 500m -> excluded!
+    ],
+    20.2961,
+    85.8245,
+    500
+  );
+  assert.equal(places.length, 2);
+  assert.equal(places[0].name, 'Ram Mandir');
+  assert.equal(places[0].category, 'Temple');
+  assert.equal(places[1].name, 'Unit 9 High School');
+  assert.equal(places[1].category, 'School');
+  assert.ok(places[0].distanceMeters < places[1].distanceMeters);
 });

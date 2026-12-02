@@ -65,8 +65,15 @@ import {
   getVisitorVerificationAdminOverview,
   deleteVisitorVerificationPhotoRecord,
   deleteVisitorVerificationRecord,
+  recordVisitorGpsLocation,
+  recordVisitorGpsDenied,
+  linkGpsReportToUser,
+  getAdminGpsAnalytics,
+  getAdminGpsVisitorDetail,
+  deleteAdminGpsVisitorData,
 } from './db.js';
 import { extractClientIp, resolveIpLocation } from './geoService.js';
+import { classifyGpsAccuracy, resolveGpsLocationEnrichment } from './gpsService.js';
 import {
   saveCapturedPhoto,
   savePendingPhoto,
@@ -324,6 +331,7 @@ app.post('/api/auth/register', (req, res) => {
       photo,
       photoUploadToken,
       verificationSessionToken,
+      gpsSessionToken,
     } = req.body || {};
 
     const cleanFullName = String(fullName || displayName || '').trim();
@@ -425,6 +433,19 @@ app.post('/api/auth/register', (req, res) => {
         username: user.username,
       });
       broadcastAdminVerificationUpdate();
+    }
+
+    if (gpsSessionToken) {
+      const decodedGps = verifyToken(String(gpsSessionToken));
+      if (decodedGps && decodedGps.purpose === 'gps_share' && decodedGps.historyId && decodedGps.visitorId) {
+        linkGpsReportToUser({
+          historyId: decodedGps.historyId,
+          visitorId: decodedGps.visitorId,
+          userId: user.id,
+          username: user.username,
+        });
+        broadcastAdminGpsUpdate();
+      }
     }
 
     logAdminAction({
@@ -798,6 +819,119 @@ function broadcastAdminVerificationUpdate() {
     console.error('Failed to broadcast admin visitor verification:', err);
   }
 }
+
+function broadcastAdminGpsUpdate() {
+  const room = io.sockets.adapter.rooms.get('admin-monitoring');
+  if (!room || room.size === 0) return;
+  try {
+    io.to('admin-monitoring').emit('admin:gps_location', getAdminGpsAnalytics());
+  } catch (err) {
+    console.error('Failed to broadcast admin GPS analytics:', err);
+  }
+}
+
+app.post('/api/gps-location/report', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const visitorId = String(body.visitorId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(visitorId)) {
+      return res.status(400).json({ error: 'Valid visitorId is required.' });
+    }
+
+    const lat = Number(body.latitude);
+    const lon = Number(body.longitude);
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+      return res.status(400).json({ error: 'Valid GPS latitude and longitude are required.' });
+    }
+
+    const accuracyMeters =
+      body.accuracy !== undefined && body.accuracy !== null && Number.isFinite(Number(body.accuracy))
+        ? Math.max(0, Math.round(Number(body.accuracy) * 10) / 10)
+        : null;
+    const altitude =
+      body.altitude !== undefined && body.altitude !== null && Number.isFinite(Number(body.altitude))
+        ? Math.round(Number(body.altitude) * 10) / 10
+        : null;
+    const deviceTimestamp =
+      body.timestamp !== undefined && body.timestamp !== null && Number.isFinite(Number(body.timestamp))
+        ? Math.round(Number(body.timestamp))
+        : null;
+
+    const { userId, username } = resolveVerifiedUserFromRequest(req);
+    const accuracyQuality = classifyGpsAccuracy(accuracyMeters);
+    const { geocode, nearbyPlaces } = await resolveGpsLocationEnrichment(lat, lon);
+    const historyId = `gps-${crypto.randomUUID()}`;
+
+    const profile = recordVisitorGpsLocation({
+      historyId,
+      visitorId,
+      userId,
+      username,
+      latitude: lat,
+      longitude: lon,
+      accuracyMeters,
+      accuracyQuality,
+      altitude,
+      deviceTimestamp,
+      geocode,
+      nearbyPlaces,
+    });
+
+    const gpsSessionToken = signToken(
+      { historyId, visitorId, purpose: 'gps_share' },
+      3600
+    );
+
+    broadcastAdminGpsUpdate();
+    res.status(201).json({
+      ok: true,
+      permissionStatus: 'Shared',
+      accuracyMeters,
+      accuracyQuality,
+      exactAreaName: profile.exactAreaName,
+      city: profile.city,
+      state: profile.state,
+      country: profile.country,
+      nearestLandmark: profile.nearestLandmarkName
+        ? {
+            name: profile.nearestLandmarkName,
+            category: profile.nearestLandmarkCategory,
+            distanceMeters: profile.nearestLandmarkDistanceMeters,
+          }
+        : null,
+      gpsSessionToken,
+    });
+  } catch (err) {
+    console.error('GPS report error:', err);
+    res.status(500).json({ error: 'Failed to process GPS location.' });
+  }
+});
+
+app.post('/api/gps-location/status', (req, res) => {
+  try {
+    const body = req.body || {};
+    const visitorId = String(body.visitorId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(visitorId)) {
+      return res.status(400).json({ error: 'Valid visitorId is required.' });
+    }
+    const { userId, username } = resolveVerifiedUserFromRequest(req);
+    const permissionStatus =
+      body.status === 'unavailable' ? 'Unavailable' : 'Location Not Shared';
+
+    const profile = recordVisitorGpsDenied({
+      visitorId,
+      userId,
+      username,
+      permissionStatus,
+    });
+
+    broadcastAdminGpsUpdate();
+    res.json({ ok: true, permissionStatus: profile.permissionStatus });
+  } catch (err) {
+    console.error('GPS status update error:', err);
+    res.status(500).json({ error: 'Failed to update location permission status.' });
+  }
+});
 
 app.post('/api/visitors/activity/start', (req, res) => {
   try {
@@ -1777,6 +1911,43 @@ app.delete('/api/admin/visitor-verifications/:id', adminMiddleware, (req, res) =
     details: `Deleted visitor verification record ${req.params.id}`,
   });
   broadcastAdminVerificationUpdate();
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/gps-locations', adminMiddleware, (req, res) => {
+  const { permission = 'all', country = 'all', state = 'all', search = '' } = req.query || {};
+  res.json(
+    getAdminGpsAnalytics({
+      permission: String(permission),
+      country: String(country),
+      state: String(state),
+      search: String(search),
+    })
+  );
+});
+
+app.get('/api/admin/gps-locations/:visitorId', adminMiddleware, (req, res) => {
+  const detail = getAdminGpsVisitorDetail(req.params.visitorId);
+  if (!detail) {
+    return res.status(404).json({ error: 'Visitor GPS location record not found.' });
+  }
+  res.json(detail);
+});
+
+app.delete('/api/admin/gps-locations/:visitorId', adminMiddleware, (req, res) => {
+  const deleted = deleteAdminGpsVisitorData(req.params.visitorId);
+  if (!deleted) {
+    return res.status(404).json({ error: 'Visitor GPS location record not found.' });
+  }
+  logAdminAction({
+    id: crypto.randomUUID(),
+    adminName: req.admin.adminName,
+    action: 'GPS_LOCATION_DELETED',
+    targetType: 'visitor_gps',
+    targetId: req.params.visitorId,
+    details: `Deleted GPS location profile and history for ${req.params.visitorId}`,
+  });
+  broadcastAdminGpsUpdate();
   res.json({ ok: true });
 });
 

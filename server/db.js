@@ -245,6 +245,83 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_vis_verif_visitor ON visitor_verifications (visitor_id, visit_at);
   CREATE INDEX IF NOT EXISTS idx_vis_verif_status ON visitor_verifications (registration_status, visit_at);
+
+  CREATE TABLE IF NOT EXISTS gps_geocode_cache (
+    cell_key TEXT PRIMARY KEY,
+    geocode_json TEXT NOT NULL,
+    places_json TEXT NOT NULL,
+    cached_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS visitor_gps_profiles (
+    visitor_id TEXT PRIMARY KEY,
+    user_id TEXT,
+    username TEXT,
+    permission_status TEXT NOT NULL DEFAULT 'Location Not Shared',
+    latitude REAL,
+    longitude REAL,
+    accuracy_meters REAL,
+    accuracy_quality TEXT,
+    altitude REAL,
+    device_timestamp INTEGER,
+    collected_at INTEGER NOT NULL,
+    first_shared_at INTEGER,
+    first_latitude REAL,
+    first_longitude REAL,
+    first_accuracy_meters REAL,
+    first_area_name TEXT,
+    country TEXT NOT NULL DEFAULT 'Unknown',
+    state TEXT NOT NULL DEFAULT 'Unknown',
+    district TEXT NOT NULL DEFAULT '',
+    city TEXT NOT NULL DEFAULT 'Unknown',
+    locality TEXT NOT NULL DEFAULT '',
+    sub_locality TEXT NOT NULL DEFAULT '',
+    neighbourhood TEXT NOT NULL DEFAULT '',
+    road TEXT NOT NULL DEFAULT '',
+    pin_code TEXT NOT NULL DEFAULT '',
+    exact_area_name TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    nearest_landmark_name TEXT NOT NULL DEFAULT '',
+    nearest_landmark_category TEXT NOT NULL DEFAULT '',
+    nearest_landmark_distance_m REAL,
+    nearest_landmark_lat REAL,
+    nearest_landmark_lon REAL,
+    nearby_places_json TEXT NOT NULL DEFAULT '[]',
+    total_shares INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS visitor_gps_history (
+    id TEXT PRIMARY KEY,
+    visitor_id TEXT NOT NULL,
+    user_id TEXT,
+    username TEXT,
+    permission_status TEXT NOT NULL,
+    latitude REAL,
+    longitude REAL,
+    accuracy_meters REAL,
+    accuracy_quality TEXT,
+    altitude REAL,
+    device_timestamp INTEGER,
+    collected_at INTEGER NOT NULL,
+    country TEXT NOT NULL DEFAULT 'Unknown',
+    state TEXT NOT NULL DEFAULT 'Unknown',
+    district TEXT NOT NULL DEFAULT '',
+    city TEXT NOT NULL DEFAULT 'Unknown',
+    locality TEXT NOT NULL DEFAULT '',
+    sub_locality TEXT NOT NULL DEFAULT '',
+    neighbourhood TEXT NOT NULL DEFAULT '',
+    road TEXT NOT NULL DEFAULT '',
+    pin_code TEXT NOT NULL DEFAULT '',
+    exact_area_name TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    nearest_landmark_name TEXT NOT NULL DEFAULT '',
+    nearest_landmark_category TEXT NOT NULL DEFAULT '',
+    nearest_landmark_distance_m REAL,
+    nearby_places_json TEXT NOT NULL DEFAULT '[]'
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_vis_gps_hist_vid ON visitor_gps_history (visitor_id, collected_at);
 `);
 
 for (const tbl of ['ip_geo_cache', 'visitor_locations', 'visitor_location_visits']) {
@@ -2622,6 +2699,461 @@ export function deleteVisitorVerificationRecord(id) {
   db.prepare(`UPDATE users SET linked_verification_id = NULL WHERE linked_verification_id = ?`).run(id);
   const res = db.prepare(`DELETE FROM visitor_verifications WHERE id = ?`).run(id);
   return { deleted: res.changes > 0, photoPath: existing.photo_path || null };
+}
+
+export function getCachedGpsEnrichment(cellKey, ttlMs = 24 * 60 * 60 * 1000) {
+  const row = db.prepare(`SELECT * FROM gps_geocode_cache WHERE cell_key = ?`).get(cellKey);
+  if (!row) return null;
+  if (Date.now() - row.cached_at > ttlMs) return null;
+  try {
+    return {
+      geocode: JSON.parse(row.geocode_json),
+      nearbyPlaces: JSON.parse(row.places_json),
+      cachedAt: row.cached_at,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedGpsEnrichment(cellKey, geocode, nearbyPlaces) {
+  db.prepare(`
+    INSERT INTO gps_geocode_cache (cell_key, geocode_json, places_json, cached_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(cell_key) DO UPDATE SET
+      geocode_json = excluded.geocode_json,
+      places_json = excluded.places_json,
+      cached_at = excluded.cached_at
+  `).run(
+    cellKey,
+    JSON.stringify(geocode || {}),
+    JSON.stringify(Array.isArray(nearbyPlaces) ? nearbyPlaces : []),
+    Date.now()
+  );
+}
+
+function parseJsonArray(str) {
+  try {
+    const arr = JSON.parse(str || '[]');
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function mapGpsProfileRow(r) {
+  if (!r) return null;
+  return {
+    visitorId: r.visitor_id,
+    userId: r.user_id || null,
+    username: r.username || null,
+    permissionStatus: r.permission_status,
+    latitude: r.latitude ?? null,
+    longitude: r.longitude ?? null,
+    accuracyMeters: r.accuracy_meters ?? null,
+    accuracyQuality: r.accuracy_quality || '',
+    altitude: r.altitude ?? null,
+    deviceTimestamp: r.device_timestamp ?? null,
+    collectedAt: r.collected_at,
+    firstSharedAt: r.first_shared_at ?? null,
+    firstLatitude: r.first_latitude ?? null,
+    firstLongitude: r.first_longitude ?? null,
+    firstAccuracyMeters: r.first_accuracy_meters ?? null,
+    firstAreaName: r.first_area_name || '',
+    country: r.country || 'Unknown',
+    state: r.state || 'Unknown',
+    district: r.district || '',
+    city: r.city || 'Unknown',
+    locality: r.locality || '',
+    subLocality: r.sub_locality || '',
+    neighbourhood: r.neighbourhood || '',
+    road: r.road || '',
+    pinCode: r.pin_code || '',
+    exactAreaName: r.exact_area_name || '',
+    displayName: r.display_name || '',
+    nearestLandmarkName: r.nearest_landmark_name || '',
+    nearestLandmarkCategory: r.nearest_landmark_category || '',
+    nearestLandmarkDistanceMeters: r.nearest_landmark_distance_m ?? null,
+    nearestLandmarkLat: r.nearest_landmark_lat ?? null,
+    nearestLandmarkLon: r.nearest_landmark_lon ?? null,
+    nearbyPlaces: parseJsonArray(r.nearby_places_json),
+    totalShares: r.total_shares || 0,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function recordVisitorGpsLocation({
+  historyId,
+  visitorId,
+  userId = null,
+  username = null,
+  latitude,
+  longitude,
+  accuracyMeters = null,
+  accuracyQuality = 'Unknown',
+  altitude = null,
+  deviceTimestamp = null,
+  geocode = {},
+  nearbyPlaces = [],
+}) {
+  const now = Date.now();
+  const placesList = Array.isArray(nearbyPlaces) ? nearbyPlaces : [];
+  const nearest = placesList[0] || null;
+  const placesJson = JSON.stringify(placesList);
+
+  const country = geocode.country || 'Unknown';
+  const state = geocode.state || 'Unknown';
+  const district = geocode.district || '';
+  const city = geocode.city || 'Unknown';
+  const locality = geocode.locality || '';
+  const subLocality = geocode.subLocality || '';
+  const neighbourhood = geocode.neighbourhood || '';
+  const road = geocode.road || '';
+  const pinCode = geocode.pinCode || '';
+  const exactAreaName = geocode.exactAreaName || '';
+  const displayName = geocode.displayName || '';
+
+  const nearestName = nearest?.name || '';
+  const nearestCategory = nearest?.category || '';
+  const nearestDist = nearest?.distanceMeters ?? null;
+  const nearestLat = nearest?.latitude ?? null;
+  const nearestLon = nearest?.longitude ?? null;
+
+  db.prepare(`
+    INSERT INTO visitor_gps_history (
+      id, visitor_id, user_id, username, permission_status,
+      latitude, longitude, accuracy_meters, accuracy_quality, altitude,
+      device_timestamp, collected_at,
+      country, state, district, city, locality, sub_locality, neighbourhood,
+      road, pin_code, exact_area_name, display_name,
+      nearest_landmark_name, nearest_landmark_category, nearest_landmark_distance_m,
+      nearby_places_json
+    )
+    VALUES (?, ?, ?, ?, 'Shared', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    historyId,
+    visitorId,
+    userId,
+    username,
+    latitude,
+    longitude,
+    accuracyMeters,
+    accuracyQuality,
+    altitude,
+    deviceTimestamp,
+    now,
+    country,
+    state,
+    district,
+    city,
+    locality,
+    subLocality,
+    neighbourhood,
+    road,
+    pinCode,
+    exactAreaName,
+    displayName,
+    nearestName,
+    nearestCategory,
+    nearestDist,
+    placesJson
+  );
+
+  const existing = db.prepare(`SELECT * FROM visitor_gps_profiles WHERE visitor_id = ?`).get(visitorId);
+  if (existing && existing.first_shared_at) {
+    db.prepare(`
+      UPDATE visitor_gps_profiles
+      SET user_id = COALESCE(?, user_id),
+          username = COALESCE(?, username),
+          permission_status = 'Shared',
+          latitude = ?,
+          longitude = ?,
+          accuracy_meters = ?,
+          accuracy_quality = ?,
+          altitude = ?,
+          device_timestamp = ?,
+          collected_at = ?,
+          country = ?,
+          state = ?,
+          district = ?,
+          city = ?,
+          locality = ?,
+          sub_locality = ?,
+          neighbourhood = ?,
+          road = ?,
+          pin_code = ?,
+          exact_area_name = ?,
+          display_name = ?,
+          nearest_landmark_name = ?,
+          nearest_landmark_category = ?,
+          nearest_landmark_distance_m = ?,
+          nearest_landmark_lat = ?,
+          nearest_landmark_lon = ?,
+          nearby_places_json = ?,
+          total_shares = total_shares + 1,
+          updated_at = ?
+      WHERE visitor_id = ?
+    `).run(
+      userId,
+      username,
+      latitude,
+      longitude,
+      accuracyMeters,
+      accuracyQuality,
+      altitude,
+      deviceTimestamp,
+      now,
+      country,
+      state,
+      district,
+      city,
+      locality,
+      subLocality,
+      neighbourhood,
+      road,
+      pinCode,
+      exactAreaName,
+      displayName,
+      nearestName,
+      nearestCategory,
+      nearestDist,
+      nearestLat,
+      nearestLon,
+      placesJson,
+      now,
+      visitorId
+    );
+  } else {
+    db.prepare(`
+      INSERT INTO visitor_gps_profiles (
+        visitor_id, user_id, username, permission_status,
+        latitude, longitude, accuracy_meters, accuracy_quality, altitude,
+        device_timestamp, collected_at,
+        first_shared_at, first_latitude, first_longitude, first_accuracy_meters, first_area_name,
+        country, state, district, city, locality, sub_locality, neighbourhood,
+        road, pin_code, exact_area_name, display_name,
+        nearest_landmark_name, nearest_landmark_category, nearest_landmark_distance_m,
+        nearest_landmark_lat, nearest_landmark_lon,
+        nearby_places_json, total_shares, updated_at
+      )
+      VALUES (?, ?, ?, 'Shared', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      ON CONFLICT(visitor_id) DO UPDATE SET
+        user_id = COALESCE(excluded.user_id, visitor_gps_profiles.user_id),
+        username = COALESCE(excluded.username, visitor_gps_profiles.username),
+        permission_status = 'Shared',
+        latitude = excluded.latitude,
+        longitude = excluded.longitude,
+        accuracy_meters = excluded.accuracy_meters,
+        accuracy_quality = excluded.accuracy_quality,
+        altitude = excluded.altitude,
+        device_timestamp = excluded.device_timestamp,
+        collected_at = excluded.collected_at,
+        first_shared_at = COALESCE(visitor_gps_profiles.first_shared_at, excluded.first_shared_at),
+        first_latitude = COALESCE(visitor_gps_profiles.first_latitude, excluded.first_latitude),
+        first_longitude = COALESCE(visitor_gps_profiles.first_longitude, excluded.first_longitude),
+        first_accuracy_meters = COALESCE(visitor_gps_profiles.first_accuracy_meters, excluded.first_accuracy_meters),
+        first_area_name = COALESCE(NULLIF(visitor_gps_profiles.first_area_name, ''), excluded.first_area_name),
+        country = excluded.country,
+        state = excluded.state,
+        district = excluded.district,
+        city = excluded.city,
+        locality = excluded.locality,
+        sub_locality = excluded.sub_locality,
+        neighbourhood = excluded.neighbourhood,
+        road = excluded.road,
+        pin_code = excluded.pin_code,
+        exact_area_name = excluded.exact_area_name,
+        display_name = excluded.display_name,
+        nearest_landmark_name = excluded.nearest_landmark_name,
+        nearest_landmark_category = excluded.nearest_landmark_category,
+        nearest_landmark_distance_m = excluded.nearest_landmark_distance_m,
+        nearest_landmark_lat = excluded.nearest_landmark_lat,
+        nearest_landmark_lon = excluded.nearest_landmark_lon,
+        nearby_places_json = excluded.nearby_places_json,
+        total_shares = visitor_gps_profiles.total_shares + 1,
+        updated_at = excluded.updated_at
+    `).run(
+      visitorId,
+      userId,
+      username,
+      latitude,
+      longitude,
+      accuracyMeters,
+      accuracyQuality,
+      altitude,
+      deviceTimestamp,
+      now,
+      now,
+      latitude,
+      longitude,
+      accuracyMeters,
+      exactAreaName || city || nearestName,
+      country,
+      state,
+      district,
+      city,
+      locality,
+      subLocality,
+      neighbourhood,
+      road,
+      pinCode,
+      exactAreaName,
+      displayName,
+      nearestName,
+      nearestCategory,
+      nearestDist,
+      nearestLat,
+      nearestLon,
+      placesJson,
+      now
+    );
+  }
+
+  return mapGpsProfileRow(db.prepare(`SELECT * FROM visitor_gps_profiles WHERE visitor_id = ?`).get(visitorId));
+}
+
+export function recordVisitorGpsDenied({
+  visitorId,
+  userId = null,
+  username = null,
+  permissionStatus = 'Location Not Shared',
+}) {
+  const now = Date.now();
+  const existing = db.prepare(`SELECT * FROM visitor_gps_profiles WHERE visitor_id = ?`).get(visitorId);
+  if (existing && existing.permission_status === 'Shared') {
+    if (userId || username) {
+      db.prepare(`
+        UPDATE visitor_gps_profiles
+        SET user_id = COALESCE(user_id, ?),
+            username = COALESCE(username, ?),
+            updated_at = ?
+        WHERE visitor_id = ?
+      `).run(userId, username, now, visitorId);
+    }
+    return mapGpsProfileRow(db.prepare(`SELECT * FROM visitor_gps_profiles WHERE visitor_id = ?`).get(visitorId));
+  }
+
+  db.prepare(`
+    INSERT INTO visitor_gps_profiles (
+      visitor_id, user_id, username, permission_status,
+      collected_at, updated_at, total_shares
+    )
+    VALUES (?, ?, ?, ?, ?, ?, 0)
+    ON CONFLICT(visitor_id) DO UPDATE SET
+      user_id = COALESCE(excluded.user_id, visitor_gps_profiles.user_id),
+      username = COALESCE(excluded.username, visitor_gps_profiles.username),
+      permission_status = excluded.permission_status,
+      updated_at = excluded.updated_at
+  `).run(visitorId, userId, username, permissionStatus, now, now);
+
+  return mapGpsProfileRow(db.prepare(`SELECT * FROM visitor_gps_profiles WHERE visitor_id = ?`).get(visitorId));
+}
+
+export function linkGpsReportToUser({ historyId, visitorId, userId, username }) {
+  if (!userId || !username) return;
+  db.prepare(`
+    UPDATE visitor_gps_history
+    SET user_id = ?, username = ?
+    WHERE id = ? AND visitor_id = ? AND user_id IS NULL
+  `).run(userId, username, historyId, visitorId);
+  db.prepare(`
+    UPDATE visitor_gps_profiles
+    SET user_id = COALESCE(user_id, ?),
+        username = COALESCE(username, ?),
+        updated_at = ?
+    WHERE visitor_id = ?
+  `).run(userId, username, Date.now(), visitorId);
+}
+
+export function getAdminGpsAnalytics({ permission = 'all', country = 'all', state = 'all', search = '' } = {}) {
+  const rows = db.prepare(`SELECT * FROM visitor_gps_profiles ORDER BY updated_at DESC`).all();
+  const allProfiles = rows.map(mapGpsProfileRow);
+
+  const q = String(search || '').trim().toLowerCase();
+  const filtered = allProfiles.filter((p) => {
+    if (permission !== 'all' && p.permissionStatus !== permission) return false;
+    if (country !== 'all' && p.country !== country) return false;
+    if (state !== 'all' && p.state !== state) return false;
+    if (q) {
+      const hay = `${p.visitorId} ${p.username || ''} ${p.country} ${p.state} ${p.city} ${p.district} ${p.exactAreaName} ${p.nearestLandmarkName}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const sharedList = allProfiles.filter((p) => p.permissionStatus === 'Shared');
+  const deniedList = allProfiles.filter((p) => p.permissionStatus !== 'Shared');
+  const withLandmark = sharedList.filter((p) => Boolean(p.nearestLandmarkName));
+
+  const countries = Array.from(new Set(sharedList.map((p) => p.country).filter((c) => c && c !== 'Unknown'))).sort();
+  const states = Array.from(new Set(sharedList.map((p) => p.state).filter((s) => s && s !== 'Unknown'))).sort();
+
+  return {
+    stats: {
+      totalTrackedVisitors: allProfiles.length,
+      consentedSharedCount: sharedList.length,
+      deniedCount: deniedList.length,
+      nearbyLandmarkCount: withLandmark.length,
+      countriesCount: countries.length,
+      statesCount: states.length,
+    },
+    visitors: filtered,
+    filterOptions: {
+      countries,
+      states,
+    },
+  };
+}
+
+export function getAdminGpsVisitorDetail(visitorId) {
+  const profileRow = db.prepare(`SELECT * FROM visitor_gps_profiles WHERE visitor_id = ?`).get(visitorId);
+  if (!profileRow) return null;
+  const historyRows = db.prepare(`
+    SELECT * FROM visitor_gps_history
+    WHERE visitor_id = ?
+    ORDER BY collected_at DESC
+    LIMIT 100
+  `).all(visitorId);
+
+  return {
+    profile: mapGpsProfileRow(profileRow),
+    history: historyRows.map((h) => ({
+      id: h.id,
+      visitorId: h.visitor_id,
+      userId: h.user_id || null,
+      username: h.username || null,
+      permissionStatus: h.permission_status,
+      latitude: h.latitude ?? null,
+      longitude: h.longitude ?? null,
+      accuracyMeters: h.accuracy_meters ?? null,
+      accuracyQuality: h.accuracy_quality || '',
+      altitude: h.altitude ?? null,
+      deviceTimestamp: h.device_timestamp ?? null,
+      collectedAt: h.collected_at,
+      country: h.country || 'Unknown',
+      state: h.state || 'Unknown',
+      district: h.district || '',
+      city: h.city || 'Unknown',
+      locality: h.locality || '',
+      subLocality: h.sub_locality || '',
+      neighbourhood: h.neighbourhood || '',
+      road: h.road || '',
+      pinCode: h.pin_code || '',
+      exactAreaName: h.exact_area_name || '',
+      displayName: h.display_name || '',
+      nearestLandmarkName: h.nearest_landmark_name || '',
+      nearestLandmarkCategory: h.nearest_landmark_category || '',
+      nearestLandmarkDistanceMeters: h.nearest_landmark_distance_m ?? null,
+      nearbyPlaces: parseJsonArray(h.nearby_places_json),
+    })),
+  };
+}
+
+export function deleteAdminGpsVisitorData(visitorId) {
+  const existing = db.prepare(`SELECT visitor_id FROM visitor_gps_profiles WHERE visitor_id = ?`).get(visitorId);
+  const hRes = db.prepare(`DELETE FROM visitor_gps_history WHERE visitor_id = ?`).run(visitorId);
+  const pRes = db.prepare(`DELETE FROM visitor_gps_profiles WHERE visitor_id = ?`).run(visitorId);
+  return Boolean(existing || hRes.changes > 0 || pRes.changes > 0);
 }
 
 export default db;
