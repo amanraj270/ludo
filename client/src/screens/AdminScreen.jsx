@@ -100,6 +100,8 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
   const [deviceStats, setDeviceStats] = useState(null);
   const [deviceSearch, setDeviceSearch] = useState('');
   const [deviceBrandFilter, setDeviceBrandFilter] = useState('all');
+  const [deviceModelFilter, setDeviceModelFilter] = useState('all');
+  const [deviceTypeFilter, setDeviceTypeFilter] = useState('all');
   const [deviceOsFilter, setDeviceOsFilter] = useState('all');
   const [deviceVisitorFilter, setDeviceVisitorFilter] = useState('all'); // 'all' | 'new' | 'returning'
   const [detailDevice, setDetailDevice] = useState(null);
@@ -1702,16 +1704,48 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
                 </select>
 
                 <select
+                  value={deviceModelFilter}
+                  onChange={(e) => setDeviceModelFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200 max-w-[180px]"
+                >
+                  <option value="all">All Models</option>
+                  {Array.from(
+                    new Set(
+                      devices
+                        .map((d) => d.exactModel || d.phoneModel)
+                        .filter(Boolean)
+                    )
+                  ).map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={deviceTypeFilter}
+                  onChange={(e) => setDeviceTypeFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200"
+                >
+                  <option value="all">All Device Types</option>
+                  {Array.from(new Set(devices.map((d) => d.deviceType).filter(Boolean))).map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+
+                <select
                   value={deviceOsFilter}
                   onChange={(e) => setDeviceOsFilter(e.target.value)}
                   className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200"
                 >
                   <option value="all">All OS</option>
-                  <option value="Android">Android</option>
-                  <option value="iOS">iOS</option>
-                  <option value="Windows">Windows</option>
-                  <option value="macOS">macOS</option>
-                  <option value="Linux">Linux</option>
+                  {Array.from(new Set(devices.map((d) => d.osName).filter(Boolean))).map((os) => (
+                    <option key={os} value={os}>
+                      {os}
+                    </option>
+                  ))}
                 </select>
 
                 <select
@@ -1736,7 +1770,10 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
 
             {(() => {
               const filteredDevices = devices.filter((d) => {
+                const displayModel = d.exactModel || d.phoneModel;
                 if (deviceBrandFilter !== 'all' && d.brand !== deviceBrandFilter) return false;
+                if (deviceModelFilter !== 'all' && displayModel !== deviceModelFilter) return false;
+                if (deviceTypeFilter !== 'all' && d.deviceType !== deviceTypeFilter) return false;
                 if (deviceOsFilter !== 'all' && d.osName !== deviceOsFilter) return false;
                 if (deviceVisitorFilter === 'new' && d.visitCount > 1) return false;
                 if (deviceVisitorFilter === 'returning' && d.visitCount <= 1) return false;
@@ -1747,6 +1784,8 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
                   d.visitorId?.toLowerCase().includes(q) ||
                   d.brand?.toLowerCase().includes(q) ||
                   d.phoneModel?.toLowerCase().includes(q) ||
+                  d.exactModel?.toLowerCase().includes(q) ||
+                  d.deviceType?.toLowerCase().includes(q) ||
                   d.osName?.toLowerCase().includes(q) ||
                   d.browserName?.toLowerCase().includes(q) ||
                   d.username?.toLowerCase().includes(q)
@@ -1768,10 +1807,11 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
                       <tr className="border-b border-slate-800 text-[11px] uppercase text-slate-400">
                         <th className="py-3 pr-4">Visitor ID</th>
                         <th className="py-3 px-3">Brand</th>
-                        <th className="py-3 px-3">Phone Model</th>
-                        <th className="py-3 px-3">OS</th>
-                        <th className="py-3 px-3">Browser</th>
-                        <th className="py-3 pl-3 text-right">Last Visit</th>
+                        <th className="py-3 px-3">Exact Phone Model</th>
+                        <th className="py-3 px-3">Type</th>
+                        <th className="py-3 px-3">OS / Browser</th>
+                        <th className="py-3 px-3">Screen</th>
+                        <th className="py-3 pl-3 text-right">First / Last Visit</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/70">
@@ -1783,7 +1823,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
                             setDetailDevice(d);
                           }}
                           className="hover:bg-slate-800/50 cursor-pointer transition"
-                          title="Click to view full device details"
+                          title="Click to view full device & user-agent details"
                         >
                           <td className="py-3.5 pr-4">
                             <div className="font-mono font-bold text-amber-400">{d.visitorId}</div>
@@ -1795,16 +1835,32 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
                               </span>
                             </div>
                           </td>
-                          <td className="py-3.5 px-3 font-bold text-white">{d.brand}</td>
-                          <td className="py-3.5 px-3 font-semibold text-slate-200">{d.phoneModel}</td>
-                          <td className="py-3.5 px-3 text-slate-300">
-                            {d.osName} {d.osVersion}
+                          <td className="py-3.5 px-3 font-bold text-white">{d.brand || 'Unknown'}</td>
+                          <td className="py-3.5 px-3 font-semibold text-slate-200">
+                            <div>{d.exactModel || d.phoneModel}</div>
+                            {d.exactModel && d.phoneModel && d.exactModel !== d.phoneModel && d.phoneModel !== 'Exact Model Not Available' && (
+                              <div className="text-[10px] font-mono text-slate-400">Code: {d.phoneModel}</div>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-3">
+                            <span className="px-2 py-0.5 rounded-full bg-slate-800 text-amber-300 text-[10px] font-bold">
+                              {d.deviceType}
+                            </span>
                           </td>
                           <td className="py-3.5 px-3 text-slate-300">
-                            {d.browserName} {d.browserVersion ? `v${d.browserVersion}` : ''}
+                            <div>{d.osName} {d.osVersion}</div>
+                            <div className="text-[10px] text-slate-400">
+                              {d.browserName} {d.browserVersion ? `v${d.browserVersion}` : ''}
+                            </div>
+                          </td>
+                          <td className="py-3.5 px-3 font-mono text-[11px] text-slate-300">
+                            {d.screenResolution || 'Unknown'}
                           </td>
                           <td className="py-3.5 pl-3 text-right text-slate-400 whitespace-nowrap">
-                            {new Date(d.lastVisitAt).toLocaleString()}
+                            <div>{new Date(d.lastVisitAt).toLocaleString()}</div>
+                            <div className="text-[10px] text-slate-500">
+                              1st: {new Date(d.firstVisitAt).toLocaleDateString()}
+                            </div>
                           </td>
                         </tr>
                       ))}
@@ -3700,7 +3756,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">
                 <div className="w-12 h-12 rounded-2xl bg-amber-500/15 text-amber-400 flex items-center justify-center">
-                  {detailDevice.deviceType === 'Mobile' ? (
+                  {detailDevice.deviceType === 'Mobile' || detailDevice.deviceType === 'Android Phone' || detailDevice.deviceType === 'iPhone' ? (
                     <Smartphone className="w-6 h-6" />
                   ) : detailDevice.deviceType === 'Tablet' ? (
                     <Tablet className="w-6 h-6" />
@@ -3710,7 +3766,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
                 </div>
                 <div>
                   <h3 className="font-display text-lg font-black">
-                    {detailDevice.brand} — {detailDevice.phoneModel}
+                    {detailDevice.brand} — {detailDevice.exactModel || detailDevice.phoneModel}
                   </h3>
                   <div className="font-mono text-xs text-amber-400">{detailDevice.visitorId}</div>
                 </div>
@@ -3730,8 +3786,11 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
                 <div className="font-bold text-white mt-0.5">{detailDevice.brand}</div>
               </div>
               <div>
-                <div className="text-slate-400">Exact Model</div>
-                <div className="font-bold text-white mt-0.5">{detailDevice.phoneModel}</div>
+                <div className="text-slate-400">Exact Phone Model</div>
+                <div className="font-bold text-white mt-0.5">{detailDevice.exactModel || detailDevice.phoneModel}</div>
+                {detailDevice.phoneModel && detailDevice.phoneModel !== (detailDevice.exactModel || '') && (
+                  <div className="text-[10px] font-mono text-slate-400">SKU: {detailDevice.phoneModel}</div>
+                )}
               </div>
               <div>
                 <div className="text-slate-400">Operating System</div>
@@ -3777,6 +3836,12 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
                   ) : (
                     <span className="text-slate-300">Guest</span>
                   )}
+                </div>
+              </div>
+              <div className="col-span-2">
+                <div className="text-slate-400">User-Agent Information</div>
+                <div className="font-mono text-[10px] text-slate-300 break-all mt-0.5">
+                  {detailDevice.userAgent || 'Unknown'}
                 </div>
               </div>
             </div>

@@ -335,6 +335,12 @@ const deviceColumns = new Set(db.prepare(`PRAGMA table_info(visitor_devices)`).a
 if (!deviceColumns.has('ip_masked')) {
   db.exec(`ALTER TABLE visitor_devices ADD COLUMN ip_masked TEXT`);
 }
+if (!deviceColumns.has('exact_model')) {
+  db.exec(`ALTER TABLE visitor_devices ADD COLUMN exact_model TEXT NOT NULL DEFAULT 'Exact Model Not Available'`);
+}
+if (!deviceColumns.has('user_agent')) {
+  db.exec(`ALTER TABLE visitor_devices ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''`);
+}
 
 // Safe column migrations for existing databases
 const userColumns = new Set(db.prepare(`PRAGMA table_info(users)`).all().map((c) => c.name));
@@ -904,14 +910,16 @@ export function getUsersPasswordOverview() {
 
 export function recordVisitorDevice({
   visitorId,
-  brand = 'Unknown Brand',
-  phoneModel = 'Unknown Model',
-  osName = 'Unknown OS',
+  brand = 'Unknown',
+  phoneModel = 'Exact Model Not Available',
+  exactModel = 'Exact Model Not Available',
+  osName = 'Unknown',
   osVersion = '',
-  browserName = 'Unknown Browser',
+  browserName = 'Unknown',
   browserVersion = '',
   screenResolution = '',
-  deviceType = 'Desktop',
+  deviceType = 'Desktop / Laptop',
+  userAgent = '',
   isRegistered = false,
   userId = null,
   username = null,
@@ -920,24 +928,32 @@ export function recordVisitorDevice({
   const now = Date.now();
   const existing = db.prepare(`SELECT * FROM visitor_devices WHERE visitor_id = ?`).get(visitorId);
 
+  const isBlankBrand = (v) => !v || v === 'Unknown' || v === 'Unknown Brand';
+  const isBlankModel = (v) =>
+    !v || v === 'Unknown' || v === 'Unknown Model' || v === 'Exact Model Not Available';
+  const isBlankOs = (v) => !v || v === 'Unknown' || v === 'Unknown OS';
+  const isBlankBrowser = (v) => !v || v === 'Unknown' || v === 'Unknown Browser';
+
   if (!existing) {
     db.prepare(`
       INSERT INTO visitor_devices (
-        visitor_id, brand, phone_model, os_name, os_version,
-        browser_name, browser_version, screen_resolution, device_type,
+        visitor_id, brand, phone_model, exact_model, os_name, os_version,
+        browser_name, browser_version, screen_resolution, device_type, user_agent,
         first_visit_at, last_visit_at, visit_count, is_registered, user_id, username
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
     `).run(
       visitorId,
       brand,
       phoneModel,
+      exactModel,
       osName,
       osVersion,
       browserName,
       browserVersion,
       screenResolution,
       deviceType,
+      userAgent,
       now,
       now,
       isRegistered ? 1 : 0,
@@ -945,14 +961,16 @@ export function recordVisitorDevice({
       username
     );
   } else {
-    const nextBrand = brand && brand !== 'Unknown Brand' ? brand : existing.brand;
-    const nextModel = phoneModel && phoneModel !== 'Unknown Model' ? phoneModel : existing.phone_model;
-    const nextOs = osName && osName !== 'Unknown OS' ? osName : existing.os_name;
+    const nextBrand = !isBlankBrand(brand) ? brand : existing.brand;
+    const nextModel = !isBlankModel(phoneModel) ? phoneModel : existing.phone_model;
+    const nextExactModel = !isBlankModel(exactModel) ? exactModel : (existing.exact_model || nextModel);
+    const nextOs = !isBlankOs(osName) ? osName : existing.os_name;
     const nextOsVer = osVersion || existing.os_version;
-    const nextBrowser = browserName && browserName !== 'Unknown Browser' ? browserName : existing.browser_name;
+    const nextBrowser = !isBlankBrowser(browserName) ? browserName : existing.browser_name;
     const nextBrowserVer = browserVersion || existing.browser_version;
     const nextScreen = screenResolution || existing.screen_resolution;
-    const nextType = deviceType || existing.device_type;
+    const nextType = deviceType && deviceType !== 'Unknown' ? deviceType : existing.device_type;
+    const nextUa = userAgent || existing.user_agent || '';
     const nextRegistered = isRegistered || existing.is_registered ? 1 : 0;
     const nextUserId = userId || existing.user_id;
     const nextUsername = username || existing.username;
@@ -961,12 +979,14 @@ export function recordVisitorDevice({
       UPDATE visitor_devices
       SET brand = ?,
           phone_model = ?,
+          exact_model = ?,
           os_name = ?,
           os_version = ?,
           browser_name = ?,
           browser_version = ?,
           screen_resolution = ?,
           device_type = ?,
+          user_agent = ?,
           last_visit_at = ?,
           visit_count = visit_count + ?,
           is_registered = ?,
@@ -976,12 +996,14 @@ export function recordVisitorDevice({
     `).run(
       nextBrand,
       nextModel,
+      nextExactModel,
       nextOs,
       nextOsVer,
       nextBrowser,
       nextBrowserVer,
       nextScreen,
       nextType,
+      nextUa,
       now,
       syncOnly ? 0 : 1,
       nextRegistered,
@@ -994,17 +1016,45 @@ export function recordVisitorDevice({
   return getVisitorDeviceById(visitorId);
 }
 
+export function linkVisitorDeviceToUser(visitorId, userId, username) {
+  if (!visitorId || !userId || !username) return null;
+  const now = Date.now();
+  db.prepare(`
+    UPDATE visitor_devices
+    SET is_registered = 1,
+        user_id = COALESCE(user_id, ?),
+        username = COALESCE(username, ?),
+        last_visit_at = ?
+    WHERE visitor_id = ?
+  `).run(userId, username, now, visitorId);
+  db.prepare(`
+    UPDATE visitor_locations
+    SET user_id = COALESCE(user_id, ?),
+        username = COALESCE(username, ?)
+    WHERE visitor_id = ?
+  `).run(userId, username, visitorId);
+  db.prepare(`
+    UPDATE visitor_sessions
+    SET user_id = COALESCE(user_id, ?),
+        username = COALESCE(username, ?)
+    WHERE visitor_id = ?
+  `).run(userId, username, visitorId);
+  return getVisitorDeviceById(visitorId);
+}
+
 export function getVisitorDeviceById(visitorId) {
   const row = db.prepare(`
     SELECT visitor_id AS visitorId,
            brand,
            phone_model AS phoneModel,
+           COALESCE(NULLIF(exact_model, ''), phone_model) AS exactModel,
            os_name AS osName,
            os_version AS osVersion,
            browser_name AS browserName,
            browser_version AS browserVersion,
            screen_resolution AS screenResolution,
            device_type AS deviceType,
+           COALESCE(user_agent, '') AS userAgent,
            first_visit_at AS firstVisitAt,
            last_visit_at AS lastVisitAt,
            visit_count AS visitCount,
@@ -1023,12 +1073,14 @@ export function getAllVisitorDevices(limit = 500) {
     SELECT visitor_id AS visitorId,
            brand,
            phone_model AS phoneModel,
+           COALESCE(NULLIF(exact_model, ''), phone_model) AS exactModel,
            os_name AS osName,
            os_version AS osVersion,
            browser_name AS browserName,
            browser_version AS browserVersion,
            screen_resolution AS screenResolution,
            device_type AS deviceType,
+           COALESCE(user_agent, '') AS userAgent,
            first_visit_at AS firstVisitAt,
            last_visit_at AS lastVisitAt,
            visit_count AS visitCount,
@@ -1047,6 +1099,8 @@ export function getVisitorDeviceStats() {
   let newVisitors = 0;
   let returningVisitors = 0;
   let mobileCount = 0;
+  let androidPhoneCount = 0;
+  let iphoneCount = 0;
   let tabletCount = 0;
   let desktopCount = 0;
   let androidCount = 0;
@@ -1062,9 +1116,19 @@ export function getVisitorDeviceStats() {
     if (d.visitCount <= 1) newVisitors += 1;
     else returningVisitors += 1;
 
-    if (d.deviceType === 'Mobile') mobileCount += 1;
-    else if (d.deviceType === 'Tablet') tabletCount += 1;
-    else desktopCount += 1;
+    if (d.deviceType === 'Android Phone') {
+      mobileCount += 1;
+      androidPhoneCount += 1;
+    } else if (d.deviceType === 'iPhone') {
+      mobileCount += 1;
+      iphoneCount += 1;
+    } else if (d.deviceType === 'Mobile') {
+      mobileCount += 1;
+    } else if (d.deviceType === 'Tablet') {
+      tabletCount += 1;
+    } else {
+      desktopCount += 1;
+    }
 
     if (d.osName === 'Android') androidCount += 1;
     else if (d.osName === 'iOS') iosCount += 1;
@@ -1073,19 +1137,26 @@ export function getVisitorDeviceStats() {
     if (d.isRegistered) registeredCount += 1;
     else guestCount += 1;
 
-    if (d.phoneModel && d.phoneModel !== 'Unknown Model') {
-      const key = `${d.brand}|||${d.phoneModel}`;
+    const modelDisplay = d.exactModel && d.exactModel !== 'Exact Model Not Available' ? d.exactModel : d.phoneModel;
+    if (
+      modelDisplay &&
+      modelDisplay !== 'Unknown Model' &&
+      modelDisplay !== 'Exact Model Not Available' &&
+      modelDisplay !== 'Unknown' &&
+      !modelDisplay.includes('Exact Model Not Available')
+    ) {
+      const key = `${d.brand}|||${d.phoneModel}|||${modelDisplay}`;
       modelCounts.set(key, (modelCounts.get(key) || 0) + 1);
     }
-    if (d.brand && d.brand !== 'Unknown Brand') {
+    if (d.brand && d.brand !== 'Unknown Brand' && d.brand !== 'Unknown') {
       brandCounts.set(d.brand, (brandCounts.get(d.brand) || 0) + 1);
     }
   }
 
   const topModels = Array.from(modelCounts.entries())
     .map(([key, count]) => {
-      const [brand, phoneModel] = key.split('|||');
-      return { brand, phoneModel, count };
+      const [brand, phoneModel, exactModel] = key.split('|||');
+      return { brand, phoneModel, exactModel, count };
     })
     .sort((a, b) => b.count - a.count)
     .slice(0, 6);
@@ -1100,6 +1171,8 @@ export function getVisitorDeviceStats() {
     newVisitors,
     returningVisitors,
     mobileCount,
+    androidPhoneCount,
+    iphoneCount,
     tabletCount,
     desktopCount,
     androidCount,

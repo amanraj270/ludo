@@ -71,9 +71,11 @@ import {
   getAdminGpsAnalytics,
   getAdminGpsVisitorDetail,
   deleteAdminGpsVisitorData,
+  linkVisitorDeviceToUser,
 } from './db.js';
 import { extractClientIp, resolveIpLocation } from './geoService.js';
 import { classifyGpsAccuracy, resolveGpsLocationEnrichment } from './gpsService.js';
+import { lookupCatalogModel, resolveDeviceFromSignals } from '../shared/deviceCatalog.js';
 import {
   saveCapturedPhoto,
   savePendingPhoto,
@@ -109,6 +111,13 @@ const PORT = Number(process.env.PORT) || 3001;
 const app = express();
 app.use(cors({ origin: true, credentials: true }));
 app.use(express.json({ limit: '4mb' }));
+app.use((_req, res, next) => {
+  res.setHeader(
+    'Accept-CH',
+    'Sec-CH-UA-Model, Sec-CH-UA-Platform, Sec-CH-UA-Platform-Version, Sec-CH-UA-Mobile, Sec-CH-UA-Full-Version-List'
+  );
+  next();
+});
 
 const server = http.createServer(app);
 const io = new SocketIOServer(server, {
@@ -332,6 +341,7 @@ app.post('/api/auth/register', (req, res) => {
       photoUploadToken,
       verificationSessionToken,
       gpsSessionToken,
+      visitorId,
     } = req.body || {};
 
     const cleanFullName = String(fullName || displayName || '').trim();
@@ -448,6 +458,11 @@ app.post('/api/auth/register', (req, res) => {
       }
     }
 
+    const reqVisitorId = String(visitorId || req.headers['x-visitor-id'] || '').trim();
+    if (/^[a-zA-Z0-9_-]{8,64}$/.test(reqVisitorId)) {
+      linkVisitorDeviceToUser(reqVisitorId, user.id, user.username);
+    }
+
     logAdminAction({
       id: crypto.randomUUID(),
       adminName: 'SYSTEM',
@@ -476,7 +491,7 @@ app.post('/api/auth/register', (req, res) => {
 
 app.post('/api/auth/login', (req, res) => {
   try {
-    const { identifier, password } = req.body || {};
+    const { identifier, password, visitorId } = req.body || {};
     if (!identifier || !password) {
       return res.status(400).json({ error: 'Username/email and password are required.' });
     }
@@ -488,6 +503,10 @@ app.post('/api/auth/login', (req, res) => {
       return res.status(403).json({ error: 'Your account has been blocked by the administrator.' });
     }
     const user = getUserById(row.id);
+    const reqVisitorId = String(visitorId || req.headers['x-visitor-id'] || '').trim();
+    if (/^[a-zA-Z0-9_-]{8,64}$/.test(reqVisitorId)) {
+      linkVisitorDeviceToUser(reqVisitorId, user.id, user.username);
+    }
     const token = signToken({ id: user.id, username: user.username, role: user.role, sv: user.sessionVersion });
     res.json({ token, user });
   } catch (err) {
@@ -635,7 +654,12 @@ app.get('/api/users/:id/photo', (req, res) => {
 app.post('/api/visitors/track', async (req, res) => {
   try {
     const body = req.body || {};
-    if (body.imei !== undefined || body.serialNumber !== undefined || body.macAddress !== undefined) {
+    if (
+      body.imei !== undefined ||
+      body.serialNumber !== undefined ||
+      body.macAddress !== undefined ||
+      body.imsi !== undefined
+    ) {
       return res.status(400).json({ error: 'Restricted device identifiers are not permitted.' });
     }
 
@@ -649,8 +673,30 @@ app.post('/api/visitors/track', async (req, res) => {
       return s ? s.slice(0, maxLen) : fallback;
     };
 
-    const allowedTypes = new Set(['Mobile', 'Tablet', 'Desktop']);
-    const deviceType = allowedTypes.has(body.deviceType) ? body.deviceType : 'Desktop';
+    const allowedTypes = new Set(['Android Phone', 'iPhone', 'Tablet', 'Laptop', 'Desktop / Laptop', 'Desktop', 'Mobile']);
+    const headerUa = String(body.userAgent || req.headers['user-agent'] || '').trim().slice(0, 512);
+    const unquoteHeader = (h) => String(h || '').trim().replace(/^"+|"+$/g, '');
+    const serverSignals = resolveDeviceFromSignals({
+      ua: headerUa,
+      hintModel: unquoteHeader(req.headers['sec-ch-ua-model']),
+      hintPlatform: unquoteHeader(req.headers['sec-ch-ua-platform']),
+      hintPlatformVersion: unquoteHeader(req.headers['sec-ch-ua-platform-version']),
+      hintMobile:
+        req.headers['sec-ch-ua-mobile'] === '?1'
+          ? true
+          : req.headers['sec-ch-ua-mobile'] === '?0'
+          ? false
+          : undefined,
+    });
+
+    const isUnknownish = (v) =>
+      !v ||
+      v === 'Unknown' ||
+      v === 'Unknown Brand' ||
+      v === 'Unknown Model' ||
+      v === 'Unknown OS' ||
+      v === 'Unknown Browser' ||
+      v === 'Exact Model Not Available';
 
     // Verify optional user Bearer token on server rather than trusting client-supplied user ID
     let isRegistered = false;
@@ -670,25 +716,53 @@ app.post('/api/visitors/track', async (req, res) => {
       }
     }
 
-    const brand = clean(body.brand, 'Unknown Brand', 48);
-    const phoneModel = clean(body.phoneModel, 'Unknown Model', 64);
-    const osName = clean(body.osName, 'Unknown OS', 40);
-    const osVersion = clean(body.osVersion, '', 32);
-    const browserName = clean(body.browserName, 'Unknown Browser', 48);
-    const browserVersion = clean(body.browserVersion, '', 32);
-    const screenResolution = clean(body.screenResolution, '', 32);
+    const rawClientModel = String(body.phoneModel || '').trim();
+    const chosenCode = !isUnknownish(rawClientModel)
+      ? rawClientModel.slice(0, 64)
+      : !isUnknownish(serverSignals.phoneModel)
+      ? serverSignals.phoneModel
+      : '';
+
+    const catalogHit = lookupCatalogModel(chosenCode);
+    const phoneModel = chosenCode || 'Exact Model Not Available';
+    const exactModel = !isUnknownish(body.exactModel)
+      ? clean(body.exactModel, 'Exact Model Not Available', 96)
+      : catalogHit
+      ? catalogHit.displayModel
+      : chosenCode
+      ? chosenCode
+      : serverSignals.exactModel || 'Exact Model Not Available';
+
+    const rawClientBrand = String(body.brand || '').trim();
+    const brand = !isUnknownish(rawClientBrand)
+      ? rawClientBrand.slice(0, 48)
+      : catalogHit?.brand || (serverSignals.brand && serverSignals.brand !== 'Unknown' ? serverSignals.brand : 'Unknown');
+
+    const rawClientOs = String(body.osName || '').trim();
+    const osName = !isUnknownish(rawClientOs) ? rawClientOs.slice(0, 40) : serverSignals.osName || 'Unknown';
+    const osVersion = clean(body.osVersion, serverSignals.osVersion || '', 32);
+
+    const rawClientBrowser = String(body.browserName || '').trim();
+    const browserName = !isUnknownish(rawClientBrowser)
+      ? rawClientBrowser.slice(0, 48)
+      : serverSignals.browserName || 'Unknown';
+    const browserVersion = clean(body.browserVersion, serverSignals.browserVersion || '', 32);
+    const screenResolution = clean(body.screenResolution, 'Unknown', 32);
+    const deviceType = allowedTypes.has(body.deviceType) ? body.deviceType : serverSignals.deviceType || 'Unknown';
     const syncOnly = Boolean(body.syncOnly);
 
     const saved = recordVisitorDevice({
       visitorId: rawVisitorId,
       brand,
       phoneModel,
+      exactModel,
       osName,
       osVersion,
       browserName,
       browserVersion,
       screenResolution,
       deviceType,
+      userAgent: headerUa,
       isRegistered,
       userId,
       username,
@@ -1611,12 +1685,14 @@ app.get('/api/admin/devices/export.csv', adminMiddleware, (req, res) => {
     'Visitor ID',
     'Brand',
     'Phone Model',
+    'Exact Model',
+    'Device Type',
     'OS',
     'OS Version',
     'Browser',
     'Browser Version',
     'Screen Resolution',
-    'Device Type',
+    'User Agent',
     'Status',
     'Username',
     'Total Visits',
@@ -1627,12 +1703,14 @@ app.get('/api/admin/devices/export.csv', adminMiddleware, (req, res) => {
     d.visitorId,
     d.brand,
     d.phoneModel,
+    d.exactModel || d.phoneModel,
+    d.deviceType,
     d.osName,
     d.osVersion,
     d.browserName,
     d.browserVersion,
     d.screenResolution,
-    d.deviceType,
+    d.userAgent || '',
     d.isRegistered ? 'Registered' : 'Guest',
     d.username || '',
     d.visitCount,

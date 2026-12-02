@@ -644,23 +644,50 @@ async function run() {
     assert.equal(returnVisitData.visitCount, 2);
     assert.equal(returnVisitData.isRegistered, true);
 
-    // Missing phone model defaults to 'Unknown Model'
+    // Missing phone model defaults cleanly to 'Exact Model Not Available' & 'Unknown' brand
     const unknownModelRes = await fetch(`${BASE}/api/visitors/track`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         visitorId: `vis-${uniq}-desk`,
-        brand: 'Unknown Brand',
+        brand: 'Unknown',
         phoneModel: '',
         osName: 'Windows',
         osVersion: '11',
         browserName: 'Edge',
         browserVersion: '130.0',
         screenResolution: '1920 x 1080',
-        deviceType: 'Desktop',
+        deviceType: 'Desktop / Laptop',
       }),
     });
     assert.equal(unknownModelRes.status, 201);
+
+    // Server-side User-Agent detection (iPhone Safari hiding exact model + later login linking via visitorId)
+    const iphoneVisId = `vis-${uniq}-iphone`;
+    const iphoneRes = await fetch(`${BASE}/api/visitors/track`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Version/17.4 Mobile/15E148 Safari/604.1',
+      },
+      body: JSON.stringify({
+        visitorId: iphoneVisId,
+        screenResolution: '390 x 844',
+      }),
+    });
+    assert.equal(iphoneRes.status, 201);
+
+    // Logging in with visitorId links anonymous device record to account
+    const loginLinkRes = await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        identifier: `optphoto_${uniq}`,
+        password: 'password123',
+        visitorId: iphoneVisId,
+      }),
+    });
+    assert.equal(loginLinkRes.status, 200);
 
     // Non-admin user blocked from Admin Device Monitoring API
     const nonAdminDevices = await fetch(`${BASE}/api/admin/devices`, {
@@ -676,13 +703,23 @@ async function run() {
     const adminDevicesJson = await adminDevicesRes.json();
     const samsungRec = adminDevicesJson.devices.find((d) => d.visitorId === visId);
     const deskRec = adminDevicesJson.devices.find((d) => d.visitorId === `vis-${uniq}-desk`);
+    const iphoneRec = adminDevicesJson.devices.find((d) => d.visitorId === iphoneVisId);
     assert.ok(samsungRec);
     assert.equal(samsungRec.brand, 'Samsung');
     assert.equal(samsungRec.phoneModel, 'SM-S918B');
+    assert.equal(samsungRec.exactModel, 'Galaxy S23 Ultra (SM-S918B)');
     assert.equal(samsungRec.visitCount, 2);
     assert.equal(samsungRec.isRegistered, true);
-    assert.equal(deskRec.phoneModel, 'Unknown Model');
-    assert.ok(adminDevicesJson.stats.totalVisitors >= 2);
+    assert.equal(deskRec.phoneModel, 'Exact Model Not Available');
+    assert.equal(deskRec.brand, 'Unknown');
+    assert.ok(iphoneRec);
+    assert.equal(iphoneRec.brand, 'Apple');
+    assert.equal(iphoneRec.deviceType, 'iPhone');
+    assert.equal(iphoneRec.phoneModel, 'Exact Model Not Available');
+    assert.equal(iphoneRec.isRegistered, true);
+    assert.equal(iphoneRec.username, `optphoto_${uniq}`);
+    assert.ok(iphoneRec.userAgent.includes('iPhone'));
+    assert.ok(adminDevicesJson.stats.totalVisitors >= 3);
     assert.ok(adminDevicesJson.stats.topModels.some((m) => m.phoneModel === 'SM-S918B'));
 
     const deviceCsvRes = await fetch(`${BASE}/api/admin/devices/export.csv`, {
@@ -690,8 +727,8 @@ async function run() {
     });
     assert.equal(deviceCsvRes.status, 200);
     const deviceCsvText = await deviceCsvRes.text();
-    assert.ok(deviceCsvText.includes('SM-S918B'));
-    console.log('✓ Automatic device tracking, Admin Device Monitoring, and CSV export verified');
+    assert.ok(deviceCsvText.includes('Galaxy S23 Ultra (SM-S918B)'));
+    console.log('✓ Automatic device catalog, server-side UA/Client Hints detection, login linking, and CSV export verified');
 
     // Visitor Duration & Activity Tracking + Real-Time Admin Socket.IO Monitoring
     const adminMonitorSocket = io(BASE, { transports: ['websocket'] });

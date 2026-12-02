@@ -15,6 +15,7 @@ import {
   parseNominatimResponse,
   parseOverpassElements,
 } from '../server/gpsService.js';
+import { resolveDeviceFromSignals } from '../shared/deviceCatalog.js';
 
 test('Main track has exactly 52 unique cells and 8 safe zones', () => {
   assert.equal(MAIN_TRACK.length, 52);
@@ -195,4 +196,36 @@ test('GPS distance, accuracy honesty classification, Nominatim, and Overpass 500
   assert.equal(places[1].name, 'Unit 9 High School');
   assert.equal(places[1].category, 'School');
   assert.ok(places[0].distanceMeters < places[1].distanceMeters);
+});
+
+test('Device model catalog resolves known SKUs and never guesses hidden iPhone/Chrome-K models', () => {
+  const s23 = resolveDeviceFromSignals({
+    ua: 'Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36',
+    hintModel: 'SM-S918B',
+    hintPlatform: 'Android',
+    hintPlatformVersion: '14',
+    hintMobile: true,
+  });
+  assert.equal(s23.brand, 'Samsung');
+  assert.equal(s23.phoneModel, 'SM-S918B');
+  assert.equal(s23.exactModel, 'Galaxy S23 Ultra (SM-S918B)');
+  assert.equal(s23.deviceType, 'Android Phone');
+
+  const iphone = resolveDeviceFromSignals({
+    ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Version/17.4 Mobile/15E148 Safari/604.1',
+  });
+  assert.equal(iphone.brand, 'Apple');
+  assert.equal(iphone.deviceType, 'iPhone');
+  assert.equal(iphone.osName, 'iOS');
+  assert.equal(iphone.phoneModel, 'Exact Model Not Available');
+  assert.equal(iphone.exactModel, 'iPhone (Exact Model Not Available)');
+
+  const maskedAndroid = resolveDeviceFromSignals({
+    ua: 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/129.0.0.0 Mobile Safari/537.36',
+    hintModel: 'K',
+    hintMobile: true,
+  });
+  assert.equal(maskedAndroid.brand, 'Unknown');
+  assert.equal(maskedAndroid.deviceType, 'Android Phone');
+  assert.equal(maskedAndroid.phoneModel, 'Exact Model Not Available');
 });

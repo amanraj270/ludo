@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import { apiRequest, getStoredToken, setStoredToken } from '../utils/api';
+import { getOrCreateVisitorId } from '../utils/deviceDetector';
 
 const GUEST_KEY = 'ludo_royale_guest';
 
@@ -57,9 +58,10 @@ export function AuthProvider({ children }) {
   }, [refreshUser]);
 
   const login = async (identifier, password) => {
+    const visitorId = getOrCreateVisitorId();
     const data = await apiRequest('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ identifier, password }),
+      body: JSON.stringify({ identifier, password, visitorId }),
     });
     setStoredToken(data.token);
     setUser({ ...data.user, isGuest: false });
@@ -80,6 +82,7 @@ export function AuthProvider({ children }) {
     verificationSessionToken,
     gpsSessionToken,
   }) => {
+    const visitorId = getOrCreateVisitorId();
     const data = await apiRequest('/api/auth/register', {
       method: 'POST',
       body: JSON.stringify({
@@ -95,6 +98,7 @@ export function AuthProvider({ children }) {
         photoUploadToken,
         verificationSessionToken,
         gpsSessionToken,
+        visitorId,
       }),
     });
     setStoredToken(data.token);
