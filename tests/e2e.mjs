@@ -908,6 +908,148 @@ async function run() {
     assert.ok(!locCsvText.includes(odishaIp));
     console.log('✓ IP geolocation, Indian state normalization, India map analytics, privacy masking, and CSV export verified');
 
+    // Global Visitor Tracking - 3D World Map Analytics, Country Popup, Continents & Trends
+    const usIp = '8.8.4.4';
+    const ukIp = '151.101.64.81';
+    saveCachedGeoByIpHash(hashIpAddress(usIp), {
+      country: 'United States',
+      countryCode: 'US',
+      continent: 'North America',
+      state: 'New York',
+      region: 'New York',
+      city: 'New York',
+      latitude: 40.7128,
+      longitude: -74.006,
+      isp: 'Level 3 Communications',
+      timezone: 'America/New_York',
+      isProxy: false,
+      isLocal: false,
+      provider: 'ipwho.is',
+      geoStatus: 'resolved',
+    });
+    saveCachedGeoByIpHash(hashIpAddress(ukIp), {
+      country: 'United Kingdom',
+      countryCode: 'GB',
+      continent: 'Europe',
+      state: 'England',
+      region: 'England',
+      city: 'London',
+      latitude: 51.5072,
+      longitude: -0.1276,
+      isp: 'Fastly UK',
+      timezone: 'Europe/London',
+      isProxy: false,
+      isLocal: false,
+      provider: 'ipwho.is',
+      geoStatus: 'resolved',
+    });
+
+    const globalMapPushPromise = new Promise((resolve) => {
+      const onGlobalMap = (payload) => {
+        if (
+          payload?.analytics?.stats?.totalCountriesReached >= 3 &&
+          payload?.analytics?.stats?.currentlyActiveVisitors >= 1
+        ) {
+          adminMonitorSocket.off('admin:global_map', onGlobalMap);
+          resolve(payload);
+        }
+      };
+      adminMonitorSocket.on('admin:global_map', onGlobalMap);
+    });
+
+    const usVisId = `vis-${uniq}-us1`;
+    const ukVisId = `vis-${uniq}-uk1`;
+    const trackUsRes = await fetch(`${BASE}/api/visitors/track`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-forwarded-for': usIp,
+        Authorization: `Bearer ${freshUserAuth.token}`,
+      },
+      body: JSON.stringify({
+        visitorId: usVisId,
+        brand: 'Apple',
+        phoneModel: 'iPhone 15',
+        osName: 'iOS',
+        browserName: 'Safari',
+        deviceType: 'Mobile',
+      }),
+    });
+    assert.equal(trackUsRes.status, 201);
+
+    const trackUkRes = await fetch(`${BASE}/api/visitors/track`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-forwarded-for': ukIp,
+      },
+      body: JSON.stringify({
+        visitorId: ukVisId,
+        brand: 'Dell',
+        phoneModel: 'XPS 15',
+        osName: 'Windows',
+        browserName: 'Chrome',
+        deviceType: 'Desktop',
+      }),
+    });
+    assert.equal(trackUkRes.status, 201);
+
+    // Start live session for UK visitor so active marker & currentlyActiveVisitors > 0
+    await fetch(`${BASE}/api/visitors/activity/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: `ses-${uniq}-uk`, visitorId: ukVisId, currentPage: 'home' }),
+    });
+
+    const globalPush = await globalMapPushPromise;
+    assert.ok(globalPush.analytics?.stats?.totalCountriesReached >= 3);
+
+    // Non-admin blocked from Global World Map APIs
+    const badGlobalRes = await fetch(`${BASE}/api/admin/global-map/analytics`, {
+      headers: { Authorization: `Bearer ${freshUserAuth.token}` },
+    });
+    assert.equal(badGlobalRes.status, 403);
+
+    // Admin fetches full Global Map Analytics
+    const globalRes = await fetch(`${BASE}/api/admin/global-map/analytics`, {
+      headers: { Authorization: `Bearer ${newAuth.token}` },
+    });
+    assert.equal(globalRes.status, 200);
+    const globalJson = await globalRes.json();
+    assert.ok(globalJson.stats.totalCountriesReached >= 3); // India, United States, United Kingdom
+    assert.ok(globalJson.stats.currentlyActiveVisitors >= 1);
+    assert.ok(globalJson.markers.some((m) => m.country === 'United States' && m.city === 'New York'));
+    assert.ok(globalJson.markers.some((m) => m.country === 'United Kingdom' && m.activeCount >= 1));
+    assert.ok(globalJson.continentStats.some((c) => c.continent === 'North America'));
+    assert.ok(globalJson.continentStats.some((c) => c.continent === 'Europe'));
+    assert.ok(globalJson.continentStats.some((c) => c.continent === 'Asia'));
+    assert.equal(globalJson.trafficTrends.length, 14);
+    assert.ok(!JSON.stringify(globalJson).includes(usIp));
+
+    // Filtered Global Map query (continent=Europe & device=Desktop)
+    const europeRes = await fetch(
+      `${BASE}/api/admin/global-map/analytics?continent=Europe&device=Desktop&range=today`,
+      { headers: { Authorization: `Bearer ${newAuth.token}` } }
+    );
+    assert.equal(europeRes.status, 200);
+    const europeJson = await europeRes.json();
+    assert.ok(europeJson.visitors.some((v) => v.visitorId === ukVisId));
+    assert.ok(!europeJson.visitors.some((v) => v.visitorId === usVisId));
+
+    // Country Information Popup endpoint (handles "United States of America" alias cleanly too)
+    const countryRes = await fetch(
+      `${BASE}/api/admin/global-map/country/${encodeURIComponent('United States of America')}`,
+      { headers: { Authorization: `Bearer ${newAuth.token}` } }
+    );
+    assert.equal(countryRes.status, 200);
+    const countryJson = await countryRes.json();
+    assert.equal(countryJson.countryName, 'United States');
+    assert.equal(countryJson.continent, 'North America');
+    assert.ok(countryJson.totalVisitors >= 1);
+    assert.ok(countryJson.registeredUsers >= 1);
+    assert.ok(countryJson.mostPopularCities.some((c) => c.city === 'New York'));
+    console.log('✓ Global 3D World Map analytics, live markers, continent charts, filters, and country popup verified');
+
     adminMonitorSocket.disconnect();
     console.log('✓ Visitor duration tracking, active/inactive split, page breakdown, and Admin Socket.IO monitoring verified');
 

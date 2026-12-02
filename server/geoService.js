@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { getCachedGeoByIpHash, saveCachedGeoByIpHash } from './db.js';
+import { normalizeCountryName, resolveContinent } from '../shared/geoCountries.js';
 
 const GEO_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
@@ -141,9 +142,11 @@ async function queryIpWhoIs(ip) {
   const data = await fetchJsonWithTimeout(`https://ipwho.is/${encodeURIComponent(ip)}`);
   if (!data || data.success === false) return null;
   const countryCode = String(data.country_code || '').toUpperCase();
+  const country = normalizeCountryName({ countryCode, country: data.country });
   return {
-    country: String(data.country || 'Unknown').trim() || 'Unknown',
+    country,
     countryCode,
+    continent: resolveContinent({ countryCode, country, rawContinent: data.continent }),
     state: normalizeIndianStateName(countryCode, data.region || 'Unknown'),
     region: String(data.region || '').trim(),
     city: String(data.city || 'Unknown').trim() || 'Unknown',
@@ -161,9 +164,11 @@ async function queryIpApiCo(ip) {
   const data = await fetchJsonWithTimeout(`https://ipapi.co/${encodeURIComponent(ip)}/json/`);
   if (!data || data.error) return null;
   const countryCode = String(data.country_code || '').toUpperCase();
+  const country = normalizeCountryName({ countryCode, country: data.country_name });
   return {
-    country: String(data.country_name || 'Unknown').trim() || 'Unknown',
+    country,
     countryCode,
+    continent: resolveContinent({ countryCode, country, rawContinent: data.continent_code }),
     state: normalizeIndianStateName(countryCode, data.region || 'Unknown'),
     region: String(data.region || '').trim(),
     city: String(data.city || 'Unknown').trim() || 'Unknown',
@@ -179,13 +184,15 @@ async function queryIpApiCo(ip) {
 
 async function queryIpApiCom(ip) {
   const data = await fetchJsonWithTimeout(
-    `http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,country,countryCode,regionName,city,lat,lon,timezone,isp,org,proxy,hosting`
+    `http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,continent,country,countryCode,regionName,city,lat,lon,timezone,isp,org,proxy,hosting`
   );
   if (!data || data.status !== 'success') return null;
   const countryCode = String(data.countryCode || '').toUpperCase();
+  const country = normalizeCountryName({ countryCode, country: data.country });
   return {
-    country: String(data.country || 'Unknown').trim() || 'Unknown',
+    country,
     countryCode,
+    continent: resolveContinent({ countryCode, country, rawContinent: data.continent }),
     state: normalizeIndianStateName(countryCode, data.regionName || 'Unknown'),
     region: String(data.regionName || '').trim(),
     city: String(data.city || 'Unknown').trim() || 'Unknown',
@@ -214,6 +221,7 @@ export async function resolveIpLocation(rawIp) {
       ipMasked,
       country: 'Local Network',
       countryCode: 'LOCAL',
+      continent: 'Local Network',
       state: 'Localhost',
       region: 'Private Network',
       city: 'Local Development',
@@ -232,10 +240,12 @@ export async function resolveIpLocation(rawIp) {
   const ipHash = hashIpAddress(ip);
   const cached = getCachedGeoByIpHash(ipHash, GEO_CACHE_TTL_MS);
   if (cached) {
+    const country = normalizeCountryName({ countryCode: cached.countryCode, country: cached.country });
     return {
       ipMasked,
-      country: cached.country,
+      country,
       countryCode: cached.countryCode,
+      continent: resolveContinent({ countryCode: cached.countryCode, country, rawContinent: cached.continent }),
       state: normalizeIndianStateName(cached.countryCode, cached.state),
       region: cached.region,
       city: cached.city,
@@ -279,6 +289,7 @@ export async function resolveIpLocation(rawIp) {
       ipMasked,
       country: 'Unknown',
       countryCode: '',
+      continent: 'Unknown',
       state: 'Unknown',
       region: '',
       city: 'Unknown',

@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { resolveContinent, resolveCountryMeta } from '../shared/geoCountries.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dataDir = path.resolve(__dirname, '../data');
@@ -154,6 +155,7 @@ db.exec(`
     ip_hash TEXT PRIMARY KEY,
     country TEXT NOT NULL DEFAULT 'Unknown',
     country_code TEXT NOT NULL DEFAULT '',
+    continent TEXT NOT NULL DEFAULT 'Unknown',
     state TEXT NOT NULL DEFAULT 'Unknown',
     region TEXT NOT NULL DEFAULT '',
     city TEXT NOT NULL DEFAULT 'Unknown',
@@ -173,6 +175,7 @@ db.exec(`
     ip_masked TEXT NOT NULL DEFAULT 'Unknown',
     country TEXT NOT NULL DEFAULT 'Unknown',
     country_code TEXT NOT NULL DEFAULT '',
+    continent TEXT NOT NULL DEFAULT 'Unknown',
     state TEXT NOT NULL DEFAULT 'Unknown',
     region TEXT NOT NULL DEFAULT '',
     city TEXT NOT NULL DEFAULT 'Unknown',
@@ -202,6 +205,7 @@ db.exec(`
     ip_masked TEXT NOT NULL DEFAULT 'Unknown',
     country TEXT NOT NULL DEFAULT 'Unknown',
     country_code TEXT NOT NULL DEFAULT '',
+    continent TEXT NOT NULL DEFAULT 'Unknown',
     state TEXT NOT NULL DEFAULT 'Unknown',
     region TEXT NOT NULL DEFAULT '',
     city TEXT NOT NULL DEFAULT 'Unknown',
@@ -220,6 +224,13 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_vis_loc_visits_vid ON visitor_location_visits (visitor_id, visited_at);
   CREATE INDEX IF NOT EXISTS idx_vis_loc_visits_time ON visitor_location_visits (visited_at);
 `);
+
+for (const tbl of ['ip_geo_cache', 'visitor_locations', 'visitor_location_visits']) {
+  const cols = new Set(db.prepare(`PRAGMA table_info(${tbl})`).all().map((c) => c.name));
+  if (!cols.has('continent')) {
+    db.exec(`ALTER TABLE ${tbl} ADD COLUMN continent TEXT NOT NULL DEFAULT 'Unknown'`);
+  }
+}
 
 const deviceColumns = new Set(db.prepare(`PRAGMA table_info(visitor_devices)`).all().map((c) => c.name));
 if (!deviceColumns.has('ip_masked')) {
@@ -1430,6 +1441,7 @@ export function getCachedGeoByIpHash(ipHash, ttlMs = 24 * 60 * 60 * 1000) {
   return {
     country: row.country,
     countryCode: row.country_code,
+    continent: row.continent || resolveContinent({ countryCode: row.country_code, country: row.country }),
     state: row.state,
     region: row.region,
     city: row.city,
@@ -1447,15 +1459,21 @@ export function getCachedGeoByIpHash(ipHash, ttlMs = 24 * 60 * 60 * 1000) {
 
 export function saveCachedGeoByIpHash(ipHash, geo) {
   const now = Date.now();
+  const continent = resolveContinent({
+    countryCode: geo.countryCode || '',
+    country: geo.country || 'Unknown',
+    rawContinent: geo.continent || '',
+  });
   db.prepare(`
     INSERT INTO ip_geo_cache (
-      ip_hash, country, country_code, state, region, city,
+      ip_hash, country, country_code, continent, state, region, city,
       latitude, longitude, isp, timezone, is_proxy, is_local, provider, geo_status, cached_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(ip_hash) DO UPDATE SET
       country = excluded.country,
       country_code = excluded.country_code,
+      continent = excluded.continent,
       state = excluded.state,
       region = excluded.region,
       city = excluded.city,
@@ -1472,6 +1490,7 @@ export function saveCachedGeoByIpHash(ipHash, geo) {
     ipHash,
     geo.country || 'Unknown',
     geo.countryCode || '',
+    continent,
     geo.state || 'Unknown',
     geo.region || '',
     geo.city || 'Unknown',
@@ -1493,6 +1512,7 @@ export function recordVisitorLocation({
   ipMasked = 'Unknown',
   country = 'Unknown',
   countryCode = '',
+  continent = '',
   state = 'Unknown',
   region = '',
   city = 'Unknown',
@@ -1514,6 +1534,7 @@ export function recordVisitorLocation({
   syncOnly = false,
 }) {
   const now = Date.now();
+  const resolvedContinent = resolveContinent({ countryCode, country, rawContinent: continent });
   const existing = db.prepare(`SELECT * FROM visitor_locations WHERE visitor_id = ?`).get(visitorId);
 
   if (existing) {
@@ -1524,6 +1545,7 @@ export function recordVisitorLocation({
       SET ip_masked = ?,
           country = ?,
           country_code = ?,
+          continent = ?,
           state = ?,
           region = ?,
           city = ?,
@@ -1549,6 +1571,7 @@ export function recordVisitorLocation({
       ipMasked || existing.ip_masked,
       keepExistingLocation ? existing.country : country,
       keepExistingLocation ? existing.country_code : countryCode,
+      keepExistingLocation ? (existing.continent || resolvedContinent) : resolvedContinent,
       keepExistingLocation ? existing.state : state,
       keepExistingLocation ? existing.region : region,
       keepExistingLocation ? existing.city : city,
@@ -1574,17 +1597,18 @@ export function recordVisitorLocation({
   } else {
     db.prepare(`
       INSERT INTO visitor_locations (
-        visitor_id, ip_masked, country, country_code, state, region, city,
+        visitor_id, ip_masked, country, country_code, continent, state, region, city,
         latitude, longitude, isp, timezone, is_proxy, is_local, geo_status,
         device_model, brand, os_name, os_version, browser_name, browser_version,
         user_id, username, first_visit_at, last_visit_at, total_visits
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
     `).run(
       visitorId,
       ipMasked,
       country,
       countryCode,
+      resolvedContinent,
       state,
       region,
       city,
@@ -1611,17 +1635,18 @@ export function recordVisitorLocation({
   if (!syncOnly && visitEventId) {
     db.prepare(`
       INSERT INTO visitor_location_visits (
-        id, visitor_id, ip_masked, country, country_code, state, region, city,
+        id, visitor_id, ip_masked, country, country_code, continent, state, region, city,
         latitude, longitude, isp, timezone, is_proxy, is_local, geo_status,
         user_id, username, visited_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       visitEventId,
       visitorId,
       ipMasked,
       country,
       countryCode,
+      resolvedContinent,
       state,
       region,
       city,
@@ -1943,6 +1968,405 @@ export function getVisitorLocationDetail(visitorId) {
       isProxy: Boolean(v.isProxy),
       isLocal: Boolean(v.isLocal),
     })),
+  };
+}
+
+function getSessionDurationSummaryMap() {
+  const rows = db.prepare(`
+    SELECT visitor_id AS visitorId,
+           COUNT(*) AS sessionCount,
+           COALESCE(SUM(total_ms), 0) AS totalMs,
+           COALESCE(SUM(active_ms), 0) AS activeMs
+    FROM visitor_sessions
+    GROUP BY visitor_id
+  `).all();
+  return new Map(rows.map((r) => [r.visitorId, r]));
+}
+
+export function getGlobalWorldAnalytics({
+  country = 'all',
+  city = 'all',
+  device = 'all',
+  continent = 'all',
+  range = 'all',
+  startDate = '',
+  endDate = '',
+  search = '',
+} = {}) {
+  sweepStaleVisitorSessions();
+  const activeRows = db.prepare(`SELECT DISTINCT visitor_id AS visitorId FROM visitor_sessions WHERE is_active = 1`).all();
+  const activeSet = new Set(activeRows.map((r) => r.visitorId));
+  const sessionStatsMap = getSessionDurationSummaryMap();
+
+  const devices = getAllVisitorDevices(2000);
+  const deviceTypeMap = new Map(devices.map((d) => [d.visitorId, d]));
+
+  const allProfiles = db.prepare(`
+    SELECT visitor_id AS visitorId,
+           ip_masked AS ipMasked,
+           country,
+           country_code AS countryCode,
+           continent,
+           state,
+           region,
+           city,
+           latitude,
+           longitude,
+           isp,
+           timezone,
+           is_proxy AS isProxy,
+           is_local AS isLocal,
+           geo_status AS geoStatus,
+           device_model AS deviceModel,
+           brand,
+           os_name AS osName,
+           os_version AS osVersion,
+           browser_name AS browserName,
+           browser_version AS browserVersion,
+           user_id AS userId,
+           username,
+           first_visit_at AS firstVisitAt,
+           last_visit_at AS lastVisitAt,
+           total_visits AS totalVisits
+    FROM visitor_locations
+    ORDER BY last_visit_at DESC
+  `).all();
+
+  const { minTs, maxTs } = getRangeBounds(range, startDate, endDate);
+  const hasDateFilter = range && range !== 'all';
+
+  let visitCountByVisitor = null;
+  if (hasDateFilter) {
+    const visitRows = db.prepare(`
+      SELECT visitor_id AS visitorId, COUNT(*) AS cnt
+      FROM visitor_location_visits
+      WHERE visited_at >= ? AND visited_at <= ?
+      GROUP BY visitor_id
+    `).all(minTs, maxTs);
+    visitCountByVisitor = new Map(visitRows.map((r) => [r.visitorId, r.cnt]));
+  }
+
+  const enrichedProfiles = allProfiles.map((p) => {
+    const dev = deviceTypeMap.get(p.visitorId);
+    const ses = sessionStatsMap.get(p.visitorId);
+    const meta = resolveCountryMeta({ countryCode: p.countryCode, country: p.country });
+    const resolvedCountry = meta?.name || p.country || 'Unknown';
+    const resolvedCode = meta?.countryCode || p.countryCode || '';
+    const resolvedContinent =
+      p.continent && p.continent !== 'Unknown'
+        ? p.continent
+        : resolveContinent({ countryCode: resolvedCode, country: resolvedCountry });
+    const deviceType = dev?.deviceType || 'Desktop';
+    const isRegistered = Boolean(dev?.isRegistered || p.userId);
+    return {
+      ...p,
+      country: resolvedCountry,
+      countryCode: resolvedCode,
+      numericId: meta?.numericId || '',
+      continent: resolvedContinent,
+      deviceType,
+      deviceLabel: `${p.brand} ${p.deviceModel}`.trim(),
+      isRegistered,
+      isProxy: Boolean(p.isProxy),
+      isLocal: Boolean(p.isLocal),
+      isCurrentlyActive: activeSet.has(p.visitorId),
+      sessionCount: ses?.sessionCount || 0,
+      totalTimeMs: ses?.totalMs || 0,
+    };
+  });
+
+  const dateScoped = hasDateFilter
+    ? enrichedProfiles.filter((p) => visitCountByVisitor.has(p.visitorId) || (p.lastVisitAt >= minTs && p.lastVisitAt <= maxTs))
+    : enrichedProfiles;
+
+  const countriesOpt = new Set();
+  const citiesOpt = new Set();
+  const continentsOpt = new Set();
+  const devicesOpt = new Set();
+  for (const p of dateScoped) {
+    if (p.country && p.country !== 'Unknown') countriesOpt.add(p.country);
+    if (p.city && p.city !== 'Unknown') citiesOpt.add(p.city);
+    if (p.continent && p.continent !== 'Unknown' && p.continent !== 'Local Network') continentsOpt.add(p.continent);
+    if (p.deviceType) devicesOpt.add(p.deviceType);
+  }
+
+  const q = String(search || '').trim().toLowerCase();
+  const filtered = dateScoped
+    .map((p) => ({
+      ...p,
+      filteredVisits: hasDateFilter ? (visitCountByVisitor.get(p.visitorId) || 1) : p.totalVisits,
+    }))
+    .filter((p) => {
+      if (country && country !== 'all' && p.country !== country) return false;
+      if (city && city !== 'all' && p.city !== city) return false;
+      if (continent && continent !== 'all' && p.continent !== continent) return false;
+      if (device && device !== 'all' && p.deviceType !== device) return false;
+      if (q) {
+        const hay = `${p.visitorId} ${p.username || ''} ${p.country} ${p.countryCode} ${p.continent} ${p.state} ${p.city} ${p.deviceLabel} ${p.deviceType} ${p.ipMasked} ${p.isp}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+  const countryMap = new Map();
+  const cityMap = new Map();
+  const continentMap = new Map();
+  const markerMap = new Map();
+
+  let totalVisits = 0;
+  let currentlyActiveVisitors = 0;
+  let totalTimeSumMs = 0;
+  let totalSessionCount = 0;
+  let newVisitors = 0;
+  let returningVisitors = 0;
+
+  for (const p of filtered) {
+    totalVisits += p.filteredVisits;
+    if (p.isCurrentlyActive) currentlyActiveVisitors += 1;
+    totalTimeSumMs += p.totalTimeMs;
+    totalSessionCount += p.sessionCount || 1;
+    if (p.totalVisits <= 1) newVisitors += 1;
+    else returningVisitors += 1;
+
+    const isGeoCountry = p.country && p.country !== 'Unknown' && p.country !== 'Local Network';
+    if (isGeoCountry) {
+      const cPrev = countryMap.get(p.country) || {
+        country: p.country,
+        countryCode: p.countryCode,
+        numericId: p.numericId,
+        continent: p.continent,
+        totalVisitors: 0,
+        currentlyActiveVisitors: 0,
+        registeredUsers: 0,
+        guestVisitors: 0,
+        totalVisits: 0,
+        totalTimeMs: 0,
+        sessionDivisor: 0,
+        lastVisitorActivity: 0,
+        cities: new Map(),
+      };
+      cPrev.totalVisitors += 1;
+      if (p.isCurrentlyActive) cPrev.currentlyActiveVisitors += 1;
+      if (p.isRegistered) cPrev.registeredUsers += 1;
+      else cPrev.guestVisitors += 1;
+      cPrev.totalVisits += p.filteredVisits;
+      cPrev.totalTimeMs += p.totalTimeMs;
+      cPrev.sessionDivisor += p.sessionCount || 1;
+      if (p.lastVisitAt > cPrev.lastVisitorActivity) cPrev.lastVisitorActivity = p.lastVisitAt;
+      if (p.city && p.city !== 'Unknown') {
+        cPrev.cities.set(p.city, (cPrev.cities.get(p.city) || 0) + 1);
+      }
+      countryMap.set(p.country, cPrev);
+
+      if (p.continent && p.continent !== 'Unknown' && p.continent !== 'Local Network') {
+        const contPrev = continentMap.get(p.continent) || {
+          continent: p.continent,
+          visitorCount: 0,
+          visitCount: 0,
+          activeCount: 0,
+        };
+        contPrev.visitorCount += 1;
+        contPrev.visitCount += p.filteredVisits;
+        if (p.isCurrentlyActive) contPrev.activeCount += 1;
+        continentMap.set(p.continent, contPrev);
+      }
+
+      if (p.city && p.city !== 'Unknown') {
+        const ctKey = `${p.country}|||${p.city}`;
+        const ctPrev = cityMap.get(ctKey) || {
+          city: p.city,
+          country: p.country,
+          countryCode: p.countryCode,
+          state: p.state,
+          visitorCount: 0,
+          visitCount: 0,
+          activeCount: 0,
+        };
+        ctPrev.visitorCount += 1;
+        ctPrev.visitCount += p.filteredVisits;
+        if (p.isCurrentlyActive) ctPrev.activeCount += 1;
+        cityMap.set(ctKey, ctPrev);
+      }
+
+      if (typeof p.latitude === 'number' && typeof p.longitude === 'number' && !Number.isNaN(p.latitude) && !Number.isNaN(p.longitude)) {
+        const coordKey = `${p.latitude.toFixed(2)},${p.longitude.toFixed(2)}`;
+        const mPrev = markerMap.get(coordKey) || {
+          id: coordKey,
+          latitude: p.latitude,
+          longitude: p.longitude,
+          city: p.city,
+          state: p.state,
+          country: p.country,
+          countryCode: p.countryCode,
+          visitorCount: 0,
+          activeCount: 0,
+          visitCount: 0,
+          lastVisitAt: 0,
+        };
+        mPrev.visitorCount += 1;
+        if (p.isCurrentlyActive) mPrev.activeCount += 1;
+        mPrev.visitCount += p.filteredVisits;
+        if (p.lastVisitAt > mPrev.lastVisitAt) mPrev.lastVisitAt = p.lastVisitAt;
+        markerMap.set(coordKey, mPrev);
+      }
+    }
+  }
+
+  const geoVisitorDenom = Math.max(1, Array.from(countryMap.values()).reduce((sum, c) => sum + c.totalVisitors, 0));
+  const countryStats = Array.from(countryMap.values())
+    .map((c) => ({
+      country: c.country,
+      countryCode: c.countryCode,
+      numericId: c.numericId,
+      continent: c.continent,
+      totalVisitors: c.totalVisitors,
+      currentlyActiveVisitors: c.currentlyActiveVisitors,
+      registeredUsers: c.registeredUsers,
+      guestVisitors: c.guestVisitors,
+      totalVisits: c.totalVisits,
+      averageTimeSpentMs: Math.round(c.totalTimeMs / Math.max(1, c.sessionDivisor)),
+      lastVisitorActivity: c.lastVisitorActivity,
+      percentage: Math.round((c.totalVisitors / geoVisitorDenom) * 1000) / 10,
+      topCities: Array.from(c.cities.entries())
+        .map(([cityName, count]) => ({ city: cityName, count }))
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 6),
+    }))
+    .sort((a, b) => b.totalVisitors - a.totalVisitors);
+
+  const cityStats = Array.from(cityMap.values()).sort((a, b) => b.visitorCount - a.visitorCount);
+  const continentStats = Array.from(continentMap.values()).sort((a, b) => b.visitorCount - a.visitorCount);
+  const markers = Array.from(markerMap.values()).sort((a, b) => b.activeCount - a.activeCount || b.visitorCount - a.visitorCount);
+
+  // Daily, weekly, monthly traffic & 14-day trend from real visitor_location_visits
+  const now = new Date();
+  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const weekStart = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  const monthStart = Date.now() - 30 * 24 * 60 * 60 * 1000;
+
+  const visitFilterSet = new Set(filtered.map((v) => v.visitorId));
+  const recentVisits = db.prepare(`
+    SELECT visitor_id AS visitorId, visited_at AS visitedAt
+    FROM visitor_location_visits
+    WHERE visited_at >= ?
+    ORDER BY visited_at ASC
+  `).all(monthStart);
+
+  const dailyVisitors = new Set();
+  const weeklyVisitors = new Set();
+  const monthlyVisitors = new Set();
+  let dailyVisits = 0;
+  let weeklyVisits = 0;
+  let monthlyVisits = 0;
+
+  const trendMap = new Map();
+  for (let i = 13; i >= 0; i--) {
+    const dt = new Date(dayStart - i * 24 * 60 * 60 * 1000);
+    const key = dt.toISOString().slice(0, 10);
+    trendMap.set(key, { date: key, visits: 0, visitors: new Set() });
+  }
+
+  for (const v of recentVisits) {
+    if (visitFilterSet.size > 0 && !visitFilterSet.has(v.visitorId)) continue;
+    monthlyVisits += 1;
+    monthlyVisitors.add(v.visitorId);
+    if (v.visitedAt >= weekStart) {
+      weeklyVisits += 1;
+      weeklyVisitors.add(v.visitorId);
+    }
+    if (v.visitedAt >= dayStart) {
+      dailyVisits += 1;
+      dailyVisitors.add(v.visitorId);
+    }
+    const dayKey = new Date(v.visitedAt).toISOString().slice(0, 10);
+    const bucket = trendMap.get(dayKey);
+    if (bucket) {
+      bucket.visits += 1;
+      bucket.visitors.add(v.visitorId);
+    }
+  }
+
+  const trafficTrends = Array.from(trendMap.values()).map((t) => ({
+    date: t.date,
+    visits: t.visits,
+    visitors: t.visitors.size,
+  }));
+
+  return {
+    stats: {
+      totalGlobalVisitors: filtered.length,
+      totalCountriesReached: countryStats.length,
+      currentlyActiveVisitors,
+      totalWebsiteVisits: totalVisits,
+      mostVisitedCountry: countryStats[0]
+        ? { country: countryStats[0].country, countryCode: countryStats[0].countryCode, count: countryStats[0].totalVisitors }
+        : null,
+      mostVisitedCity: cityStats[0]
+        ? { city: cityStats[0].city, country: cityStats[0].country, count: cityStats[0].visitorCount }
+        : null,
+      averageSessionDurationMs: totalSessionCount > 0 ? Math.round(totalTimeSumMs / totalSessionCount) : 0,
+    },
+    countries: countryStats,
+    top10Countries: countryStats.slice(0, 10),
+    top10Cities: cityStats.slice(0, 10),
+    continentStats,
+    markers,
+    trafficPeriods: {
+      daily: { visits: dailyVisits, visitors: dailyVisitors.size },
+      weekly: { visits: weeklyVisits, visitors: weeklyVisitors.size },
+      monthly: { visits: monthlyVisits, visitors: monthlyVisitors.size },
+    },
+    visitorBreakdown: {
+      newVisitors,
+      returningVisitors,
+    },
+    trafficTrends,
+    visitors: filtered,
+    filterOptions: {
+      countries: Array.from(countriesOpt).sort(),
+      cities: Array.from(citiesOpt).sort(),
+      continents: Array.from(continentsOpt).sort(),
+      devices: Array.from(devicesOpt).sort(),
+    },
+  };
+}
+
+export function getGlobalCountryDetail(countryQuery) {
+  const meta = resolveCountryMeta({
+    countryCode: countryQuery,
+    numericId: /^\d+$/.test(String(countryQuery || '')) ? countryQuery : '',
+    country: countryQuery,
+  });
+  const targetName = meta?.name || String(countryQuery || '').trim() || 'Unknown';
+  const targetCode = meta?.countryCode || '';
+  const targetContinent = meta?.continent || resolveContinent({ countryCode: targetCode, country: targetName });
+
+  const analytics = getGlobalWorldAnalytics({});
+  const summary = analytics.countries.find(
+    (c) =>
+      c.country.toLowerCase() === targetName.toLowerCase() ||
+      (targetCode && c.countryCode === targetCode)
+  );
+  const visitors = analytics.visitors.filter(
+    (v) =>
+      v.country.toLowerCase() === targetName.toLowerCase() ||
+      (targetCode && v.countryCode === targetCode)
+  );
+
+  return {
+    countryName: summary?.country || targetName,
+    countryCode: summary?.countryCode || targetCode,
+    numericId: meta?.numericId || summary?.numericId || '',
+    continent: summary?.continent || targetContinent,
+    totalVisitors: summary?.totalVisitors || 0,
+    currentlyActiveVisitors: summary?.currentlyActiveVisitors || 0,
+    registeredUsers: summary?.registeredUsers || 0,
+    guestVisitors: summary?.guestVisitors || 0,
+    totalVisits: summary?.totalVisits || 0,
+    averageTimeSpentMs: summary?.averageTimeSpentMs || 0,
+    mostPopularCities: summary?.topCities || [],
+    lastVisitorActivity: summary?.lastVisitorActivity || null,
+    visitors: visitors.slice(0, 50),
   };
 }
 

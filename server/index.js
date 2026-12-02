@@ -54,6 +54,8 @@ import {
   recordVisitorLocation,
   getVisitorLocationAnalytics,
   getVisitorLocationDetail,
+  getGlobalWorldAnalytics,
+  getGlobalCountryDetail,
 } from './db.js';
 import { extractClientIp, resolveIpLocation } from './geoService.js';
 import {
@@ -490,6 +492,7 @@ app.post('/api/visitors/track', async (req, res) => {
       ipMasked: geo.ipMasked,
       country: geo.country,
       countryCode: geo.countryCode,
+      continent: geo.continent,
       state: geo.state,
       region: geo.region,
       city: geo.city,
@@ -511,7 +514,17 @@ app.post('/api/visitors/track', async (req, res) => {
       syncOnly,
     });
 
-    broadcastAdminLocationUpdate();
+    broadcastAdminLocationUpdate({
+      visitorId: rawVisitorId,
+      country: geo.country,
+      countryCode: geo.countryCode,
+      city: geo.city,
+      latitude: geo.latitude,
+      longitude: geo.longitude,
+      username,
+      isSyncOnly: syncOnly,
+      timestamp: Date.now(),
+    });
 
     res.status(201).json({
       ok: true,
@@ -561,16 +574,24 @@ function broadcastAdminActivityUpdate() {
   if (!room || room.size === 0) return;
   try {
     io.to('admin-monitoring').emit('admin:visitor_activity', getActivityAnalyticsOverview());
+    io.to('admin-monitoring').emit('admin:global_map', {
+      analytics: getGlobalWorldAnalytics(),
+      arrival: null,
+    });
   } catch (err) {
     console.error('Failed to broadcast admin visitor activity:', err);
   }
 }
 
-function broadcastAdminLocationUpdate() {
+function broadcastAdminLocationUpdate(arrival = null) {
   const room = io.sockets.adapter.rooms.get('admin-monitoring');
   if (!room || room.size === 0) return;
   try {
     io.to('admin-monitoring').emit('admin:visitor_location', getVisitorLocationAnalytics());
+    io.to('admin-monitoring').emit('admin:global_map', {
+      analytics: getGlobalWorldAnalytics(),
+      arrival,
+    });
   } catch (err) {
     console.error('Failed to broadcast admin visitor location:', err);
   }
@@ -1454,6 +1475,35 @@ app.get('/api/admin/locations/export.csv', adminMiddleware, (req, res) => {
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="ludo-royale-locations.csv"');
   res.send(csv);
+});
+
+app.get('/api/admin/global-map/analytics', adminMiddleware, (req, res) => {
+  const {
+    country = 'all',
+    city = 'all',
+    device = 'all',
+    continent = 'all',
+    range = 'all',
+    startDate = '',
+    endDate = '',
+    search = '',
+  } = req.query || {};
+  res.json(
+    getGlobalWorldAnalytics({
+      country: String(country),
+      city: String(city),
+      device: String(device),
+      continent: String(continent),
+      range: String(range),
+      startDate: String(startDate),
+      endDate: String(endDate),
+      search: String(search),
+    })
+  );
+});
+
+app.get('/api/admin/global-map/country/:countryQuery', adminMiddleware, (req, res) => {
+  res.json(getGlobalCountryDetail(req.params.countryQuery));
 });
 
 // --- Socket.IO Real-Time Multiplayer ---

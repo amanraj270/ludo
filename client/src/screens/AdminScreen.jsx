@@ -42,11 +42,14 @@ import {
   Clock,
   MapPin,
   Compass,
+  BarChart3,
+  TrendingUp,
 } from 'lucide-react';
 import { io } from 'socket.io-client';
 import { COLOR_META } from '@shared/ludoEngine';
 import AvatarBadge from '../components/AvatarBadge';
 import IndiaLocationMap from '../components/IndiaLocationMap';
+import GlobalWorldMap from '../components/GlobalWorldMap';
 import { soundManager } from '../utils/soundManager';
 
 const PAGE_SIZE = 8;
@@ -110,6 +113,18 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
   const [locSearch, setLocSearch] = useState('');
   const [locationDetail, setLocationDetail] = useState(null);
   const [locationDetailLoading, setLocationDetailLoading] = useState(false);
+  const [globalAnalytics, setGlobalAnalytics] = useState(null);
+  const [globalCountryFilter, setGlobalCountryFilter] = useState('all');
+  const [globalCityFilter, setGlobalCityFilter] = useState('all');
+  const [globalDeviceFilter, setGlobalDeviceFilter] = useState('all');
+  const [globalContinentFilter, setGlobalContinentFilter] = useState('all');
+  const [globalRangeFilter, setGlobalRangeFilter] = useState('all');
+  const [globalStartDate, setGlobalStartDate] = useState('');
+  const [globalEndDate, setGlobalEndDate] = useState('');
+  const [globalSearch, setGlobalSearch] = useState('');
+  const [globalArrival, setGlobalArrival] = useState(null);
+  const [countryPopup, setCountryPopup] = useState(null);
+  const [countryPopupLoading, setCountryPopupLoading] = useState(false);
   const [nowTick, setNowTick] = useState(Date.now());
   const [loading, setLoading] = useState(false);
 
@@ -150,7 +165,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
       if (!tk) return;
       setLoading(true);
       try {
-        const [ov, rm, us, mt, al, pm, dv, act, loc] = await Promise.all([
+        const [ov, rm, us, mt, al, pm, dv, act, loc, gbl] = await Promise.all([
           adminFetch('/api/admin/overview', tk),
           adminFetch('/api/admin/rooms', tk),
           adminFetch('/api/admin/users', tk),
@@ -160,6 +175,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
           adminFetch('/api/admin/devices', tk),
           adminFetch('/api/admin/activity/overview', tk),
           adminFetch('/api/admin/locations/analytics', tk),
+          adminFetch('/api/admin/global-map/analytics', tk),
         ]);
         setOverview(ov);
         setRooms(rm.rooms || []);
@@ -172,6 +188,7 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
         setDeviceStats(dv.stats || null);
         setActivityOverview(act || null);
         setLocationAnalytics(loc || null);
+        setGlobalAnalytics(gbl || null);
       } catch (err) {
         if (err.status === 401 || err.status === 403) {
           onSessionExpired?.(err.message || 'Admin session expired.');
@@ -216,7 +233,43 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
     }
   }, [adminToken, loadFilteredLocations]);
 
-  // Real-time Socket.IO subscription for live visitor activity & location monitoring
+  const loadFilteredGlobalMap = useCallback(async () => {
+    if (!adminToken) return;
+    try {
+      const qs = new URLSearchParams({
+        country: globalCountryFilter,
+        city: globalCityFilter,
+        device: globalDeviceFilter,
+        continent: globalContinentFilter,
+        range: globalRangeFilter,
+        startDate: globalStartDate,
+        endDate: globalEndDate,
+        search: globalSearch,
+      }).toString();
+      const gbl = await adminFetch(`/api/admin/global-map/analytics?${qs}`, adminToken);
+      setGlobalAnalytics(gbl);
+    } catch {
+      // ignore transient filter fetch errors
+    }
+  }, [
+    adminToken,
+    globalCountryFilter,
+    globalCityFilter,
+    globalDeviceFilter,
+    globalContinentFilter,
+    globalRangeFilter,
+    globalStartDate,
+    globalEndDate,
+    globalSearch,
+  ]);
+
+  useEffect(() => {
+    if (adminToken) {
+      loadFilteredGlobalMap();
+    }
+  }, [adminToken, loadFilteredGlobalMap]);
+
+  // Real-time Socket.IO subscription for live visitor activity, India location, & 3D World Map
   useEffect(() => {
     if (!adminToken) return;
     const socket = io({
@@ -234,11 +287,34 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
     socket.on('admin:visitor_location', () => {
       loadFilteredLocations();
     });
+    socket.on('admin:global_map', (payload) => {
+      if (payload?.arrival) {
+        setGlobalArrival(payload.arrival);
+      }
+      loadFilteredGlobalMap();
+    });
     return () => {
       socket.emit('admin:unsubscribe');
       socket.disconnect();
     };
-  }, [adminToken, loadFilteredLocations]);
+  }, [adminToken, loadFilteredLocations, loadFilteredGlobalMap]);
+
+  const handleOpenCountryPopup = async (countryName) => {
+    if (!countryName) return;
+    soundManager.playClick();
+    setCountryPopupLoading(true);
+    try {
+      const data = await adminFetch(
+        `/api/admin/global-map/country/${encodeURIComponent(countryName)}`,
+        adminToken
+      );
+      setCountryPopup(data);
+    } catch (err) {
+      showToast('error', err.message || 'Could not load country analytics');
+    } finally {
+      setCountryPopupLoading(false);
+    }
+  };
 
   // 1-second UI ticker for live elapsed time on active visitor cards
   useEffect(() => {
@@ -729,7 +805,8 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
           { id: 'passwords', label: `Password Management (${pwUsers.length})` },
           { id: 'devices', label: `Device Monitoring (${devices.length})` },
           { id: 'activity', label: `Visitor Activity (${activityOverview?.stats?.currentlyActiveVisitors ?? 0} Live)` },
-          { id: 'locations', label: `Visitor Locations (${locationAnalytics?.stats?.totalVisitors ?? 0})` },
+          { id: 'locations', label: `India & State Map (${locationAnalytics?.stats?.totalVisitors ?? 0})` },
+          { id: 'world', label: `Global 3D Map (${globalAnalytics?.stats?.totalCountriesReached ?? 0} Countries)` },
           { id: 'rooms', label: `Live Rooms (${rooms.length})` },
           { id: 'matches', label: `Match Logs (${matches.length})` },
           { id: 'audit', label: `Registration & Audit Logs (${auditLogs.length})` },
@@ -1947,6 +2024,467 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
         </div>
       )}
 
+      {/* TAB: GLOBAL VISITOR TRACKING – INTERACTIVE 3D WORLD MAP */}
+      {tab === 'world' && globalAnalytics && (
+        <div className="space-y-6">
+          {/* Privacy Compliance Notice */}
+          <div className="rounded-2xl bg-sky-500/10 border border-sky-500/30 p-3.5 text-xs text-sky-200 flex items-start gap-2.5">
+            <ShieldCheck className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+            <div>
+              <strong>Global Approximate IP Geolocation Only:</strong> Visitor locations and coordinates on the 3D globe are derived strictly from backend IP geolocation without GPS permissions. IPs are stored masked, exact residential addresses are never exposed, and access is restricted to verified administrators.
+            </div>
+          </div>
+
+          {/* Section 5: 7 Global Analytics Dashboard KPI Cards (Above Map) */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+            {[
+              { label: 'Total Global Visitors', val: globalAnalytics.stats.totalGlobalVisitors, color: 'text-white' },
+              { label: 'Countries Reached', val: globalAnalytics.stats.totalCountriesReached, color: 'text-sky-400' },
+              {
+                label: 'Currently Active',
+                val: globalAnalytics.stats.currentlyActiveVisitors,
+                color: 'text-emerald-400',
+                pulse: true,
+              },
+              { label: 'Total Website Visits', val: globalAnalytics.stats.totalWebsiteVisits, color: 'text-amber-400' },
+              {
+                label: 'Most Visited Country',
+                val: globalAnalytics.stats.mostVisitedCountry?.country || '—',
+                sub: globalAnalytics.stats.mostVisitedCountry ? `${globalAnalytics.stats.mostVisitedCountry.count} visitors` : 'No data',
+                color: 'text-orange-400',
+              },
+              {
+                label: 'Most Visited City',
+                val: globalAnalytics.stats.mostVisitedCity?.city || '—',
+                sub: globalAnalytics.stats.mostVisitedCity ? `${globalAnalytics.stats.mostVisitedCity.country} (${globalAnalytics.stats.mostVisitedCity.count})` : 'No data',
+                color: 'text-cyan-400',
+              },
+              {
+                label: 'Avg Session Duration',
+                val: formatDuration(globalAnalytics.stats.averageSessionDurationMs),
+                color: 'text-purple-400',
+              },
+            ].map((card) => (
+              <div
+                key={card.label}
+                className="rounded-2xl bg-slate-900 border border-slate-800 p-4"
+              >
+                <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-slate-400">
+                  <span>{card.label}</span>
+                  {card.pulse && <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />}
+                </div>
+                <div className={`font-display text-lg sm:text-xl font-black mt-1 truncate ${card.color}`}>
+                  {card.val}
+                </div>
+                {card.sub && <div className="text-[10px] text-slate-400 mt-0.5 truncate">{card.sub}</div>}
+              </div>
+            ))}
+          </div>
+
+          {/* Interactive 3D Globe World Map */}
+          <GlobalWorldMap
+            countries={globalAnalytics.countries}
+            markers={globalAnalytics.markers}
+            selectedCountry={globalCountryFilter}
+            lastArrival={globalArrival}
+            onSelectCountry={(countryName) => {
+              handleOpenCountryPopup(countryName);
+            }}
+            onSelectMarker={(markerProps) => {
+              if (markerProps?.country) {
+                handleOpenCountryPopup(markerProps.country);
+              }
+            }}
+          />
+
+          {/* Section 7: Global Traffic Analytics Visualizations */}
+          <div className="grid lg:grid-cols-12 gap-5">
+            {/* Top 10 Countries by Visitors + Traffic % */}
+            <div className="lg:col-span-6 rounded-3xl bg-slate-900 border border-slate-800 p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 font-display font-black text-base text-white">
+                  <BarChart3 className="w-4 h-4 text-sky-400" />
+                  <span>Top 10 Countries by Visitors</span>
+                </div>
+                <span className="text-[11px] text-slate-400">Click country for popup</span>
+              </div>
+              {globalAnalytics.top10Countries.length === 0 ? (
+                <div className="py-6 text-center text-xs text-slate-400">
+                  No country traffic recorded yet for the active filter.
+                </div>
+              ) : (
+                <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
+                  {globalAnalytics.top10Countries.map((c, idx) => (
+                    <button
+                      key={c.country}
+                      type="button"
+                      onClick={() => handleOpenCountryPopup(c.country)}
+                      className="w-full text-left p-2.5 rounded-2xl bg-slate-950/60 border border-slate-800 hover:border-sky-500/40 transition cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between text-xs mb-1">
+                        <span className="font-bold text-white flex items-center gap-1.5">
+                          <span className="text-[10px] font-mono text-slate-500">#{idx + 1}</span>
+                          <span>{c.country}</span>
+                          {c.currentlyActiveVisitors > 0 && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 text-[9px] font-extrabold">
+                              {c.currentlyActiveVisitors} live
+                            </span>
+                          )}
+                        </span>
+                        <span className="font-mono font-bold text-sky-400">
+                          {c.totalVisitors} ({c.percentage}%)
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-400"
+                          style={{ width: `${Math.max(4, c.percentage)}%` }}
+                        />
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Top 10 Cities + Continent Breakdown */}
+            <div className="lg:col-span-6 space-y-5">
+              <div className="rounded-3xl bg-slate-900 border border-slate-800 p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-display font-black text-base text-white">
+                    Top 10 Cities Worldwide
+                  </h3>
+                  <span className="text-[11px] text-slate-400">Actual IP geolocation</span>
+                </div>
+                {globalAnalytics.top10Cities.length === 0 ? (
+                  <div className="py-5 text-center text-xs text-slate-400">No cities matched current filter.</div>
+                ) : (
+                  <div className="grid sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto pr-1">
+                    {globalAnalytics.top10Cities.map((ct) => (
+                      <button
+                        key={`${ct.country}-${ct.city}`}
+                        type="button"
+                        onClick={() => {
+                          setGlobalCountryFilter(ct.country);
+                          setGlobalCityFilter(ct.city);
+                        }}
+                        className="p-2.5 rounded-2xl bg-slate-950/60 border border-slate-800 hover:border-cyan-500/40 text-left transition cursor-pointer"
+                      >
+                        <div className="font-bold text-xs text-white truncate">{ct.city}</div>
+                        <div className="text-[10px] text-slate-400 truncate">{ct.country}</div>
+                        <div className="text-[11px] font-mono font-bold text-cyan-400 mt-1">
+                          {ct.visitorCount} visitor{ct.visitorCount === 1 ? '' : 's'} • {ct.visitCount} visits
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Visitors by Continent & New vs Returning */}
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div className="rounded-3xl bg-slate-900 border border-slate-800 p-4 space-y-2.5">
+                  <div className="text-xs font-extrabold uppercase tracking-wider text-slate-400">
+                    Visitors by Continent
+                  </div>
+                  {globalAnalytics.continentStats.length === 0 ? (
+                    <div className="text-xs text-slate-500 py-2">No continent data yet.</div>
+                  ) : (
+                    <div className="space-y-1.5 text-xs">
+                      {globalAnalytics.continentStats.map((ct) => (
+                        <button
+                          key={ct.continent}
+                          type="button"
+                          onClick={() =>
+                            setGlobalContinentFilter((prev) => (prev === ct.continent ? 'all' : ct.continent))
+                          }
+                          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl border transition cursor-pointer ${
+                            globalContinentFilter === ct.continent
+                              ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                              : 'bg-slate-950/60 border-slate-800 text-slate-200'
+                          }`}
+                        >
+                          <span className="font-semibold">{ct.continent}</span>
+                          <span className="font-mono font-bold text-sky-400">{ct.visitorCount}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-3xl bg-slate-900 border border-slate-800 p-4 space-y-3">
+                  <div className="text-xs font-extrabold uppercase tracking-wider text-slate-400">
+                    New vs Returning & Periods
+                  </div>
+                  {(() => {
+                    const nv = globalAnalytics.visitorBreakdown.newVisitors;
+                    const rv = globalAnalytics.visitorBreakdown.returningVisitors;
+                    const total = Math.max(1, nv + rv);
+                    return (
+                      <div className="space-y-2">
+                        <div className="flex justify-between text-[11px] font-bold">
+                          <span className="text-cyan-400">New: {nv}</span>
+                          <span className="text-amber-400">Returning: {rv}</span>
+                        </div>
+                        <div className="h-2.5 rounded-full bg-slate-800 overflow-hidden flex">
+                          <div className="bg-cyan-400 h-full" style={{ width: `${(nv / total) * 100}%` }} />
+                          <div className="bg-amber-400 h-full" style={{ width: `${(rv / total) * 100}%` }} />
+                        </div>
+                      </div>
+                    );
+                  })()}
+                  <div className="grid grid-cols-3 gap-2 pt-1 text-center text-[10px]">
+                    {[
+                      { label: 'Daily', data: globalAnalytics.trafficPeriods.daily },
+                      { label: 'Weekly', data: globalAnalytics.trafficPeriods.weekly },
+                      { label: 'Monthly', data: globalAnalytics.trafficPeriods.monthly },
+                    ].map((p) => (
+                      <div key={p.label} className="p-2 rounded-xl bg-slate-950/70 border border-slate-800">
+                        <div className="text-slate-400 font-bold">{p.label}</div>
+                        <div className="font-mono font-black text-white text-xs mt-0.5">{p.data.visits}</div>
+                        <div className="text-[9px] text-emerald-400">{p.data.visitors} uniq</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 14-Day Global Traffic Trends Bar Chart */}
+          <div className="rounded-3xl bg-slate-900 border border-slate-800 p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 font-display font-black text-sm sm:text-base text-white">
+                <TrendingUp className="w-4 h-4 text-emerald-400" />
+                <span>14-Day Global Traffic Trends</span>
+              </div>
+              <span className="text-[11px] text-slate-400">Daily visits & unique visitors</span>
+            </div>
+            {(() => {
+              const maxVisits = Math.max(1, ...globalAnalytics.trafficTrends.map((t) => t.visits));
+              return (
+                <div className="grid grid-cols-7 sm:grid-cols-14 gap-1.5 items-end h-28 pt-3">
+                  {globalAnalytics.trafficTrends.map((d) => {
+                    const pct = d.visits > 0 ? Math.max(12, Math.round((d.visits / maxVisits) * 100)) : 4;
+                    return (
+                      <div
+                        key={d.date}
+                        className="flex flex-col items-center gap-1 h-full justify-end group"
+                        title={`${d.date}: ${d.visits} visits (${d.visitors} visitors)`}
+                      >
+                        <span className="text-[9px] font-mono text-slate-400 opacity-0 group-hover:opacity-100 transition">
+                          {d.visits}
+                        </span>
+                        <div
+                          className={`w-full rounded-t-lg transition-all ${
+                            d.visits > 0
+                              ? 'bg-gradient-to-t from-sky-600 to-emerald-400'
+                              : 'bg-slate-800'
+                          }`}
+                          style={{ height: `${pct}%` }}
+                        />
+                        <span className="text-[9px] font-mono text-slate-500">
+                          {d.date.slice(5)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+          </div>
+
+          {/* Global Filters Bar */}
+          <div className="rounded-3xl bg-slate-900 border border-slate-800 p-4 sm:p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2 flex-1">
+                <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 min-w-[200px] flex-1">
+                  <Search className="w-4 h-4 text-slate-400 shrink-0" />
+                  <input
+                    type="text"
+                    value={globalSearch}
+                    onChange={(e) => setGlobalSearch(e.target.value)}
+                    placeholder="Search Visitor ID, Country, City, Device, Username..."
+                    className="flex-1 bg-transparent text-xs text-white focus:outline-none"
+                  />
+                </div>
+
+                <select
+                  value={globalCountryFilter}
+                  onChange={(e) => {
+                    setGlobalCountryFilter(e.target.value);
+                    setGlobalCityFilter('all');
+                  }}
+                  className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-semibold text-white"
+                >
+                  <option value="all">All Countries</option>
+                  {globalAnalytics.filterOptions.countries.map((c) => (
+                    <option key={c} value={c}>{c}</option>
+                  ))}
+                </select>
+
+                <select
+                  value={globalCityFilter}
+                  onChange={(e) => setGlobalCityFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-semibold text-white"
+                >
+                  <option value="all">All Cities</option>
+                  {globalAnalytics.filterOptions.cities.map((c) => (
+                    <option key={c} value={c}>{c}</option>
+                  ))}
+                </select>
+
+                <select
+                  value={globalDeviceFilter}
+                  onChange={(e) => setGlobalDeviceFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-semibold text-white"
+                >
+                  <option value="all">All Devices</option>
+                  {globalAnalytics.filterOptions.devices.map((d) => (
+                    <option key={d} value={d}>{d}</option>
+                  ))}
+                </select>
+
+                <select
+                  value={globalRangeFilter}
+                  onChange={(e) => setGlobalRangeFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-semibold text-white"
+                >
+                  <option value="all">All Dates</option>
+                  <option value="today">Today</option>
+                  <option value="7d">Last 7 Days</option>
+                  <option value="30d">Last 30 Days</option>
+                  <option value="custom">Custom Range</option>
+                </select>
+              </div>
+
+              {(globalCountryFilter !== 'all' || globalCityFilter !== 'all' || globalDeviceFilter !== 'all' || globalContinentFilter !== 'all' || globalRangeFilter !== 'all' || globalSearch) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGlobalCountryFilter('all');
+                    setGlobalCityFilter('all');
+                    setGlobalDeviceFilter('all');
+                    setGlobalContinentFilter('all');
+                    setGlobalRangeFilter('all');
+                    setGlobalStartDate('');
+                    setGlobalEndDate('');
+                    setGlobalSearch('');
+                  }}
+                  className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold cursor-pointer"
+                >
+                  Reset Filters
+                </button>
+              )}
+            </div>
+
+            {globalRangeFilter === 'custom' && (
+              <div className="flex flex-wrap items-center gap-3 pt-1 text-xs">
+                <label className="flex items-center gap-2 text-slate-400">
+                  From:
+                  <input
+                    type="date"
+                    value={globalStartDate}
+                    onChange={(e) => setGlobalStartDate(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-white"
+                  />
+                </label>
+                <label className="flex items-center gap-2 text-slate-400">
+                  To:
+                  <input
+                    type="date"
+                    value={globalEndDate}
+                    onChange={(e) => setGlobalEndDate(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-white"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
+          {/* Section 6: Global Visitor Table */}
+          <div className="rounded-3xl bg-slate-900 border border-slate-800 p-5 sm:p-6 shadow-md space-y-4">
+            <div>
+              <h2 className="font-display text-lg font-black text-white">
+                Global Visitor Directory
+              </h2>
+              <p className="text-xs text-slate-400">
+                Click any visitor row to inspect complete location, masked IP, ISP, coordinates, and device profile.
+              </p>
+            </div>
+
+            {globalAnalytics.visitors.length === 0 ? (
+              <div className="py-10 text-center text-sm text-slate-400">
+                No global visitor records match the active filters.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-[11px] uppercase text-slate-400">
+                      <th className="py-3 pr-4">Visitor ID</th>
+                      <th className="py-3 px-3">Country</th>
+                      <th className="py-3 px-3">City</th>
+                      <th className="py-3 px-3">Device</th>
+                      <th className="py-3 px-3">Visits</th>
+                      <th className="py-3 pl-3 text-right">Last Seen</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {globalAnalytics.visitors.map((v) => (
+                      <tr
+                        key={v.visitorId}
+                        onClick={() => handleOpenLocationDetail(v.visitorId)}
+                        className="hover:bg-slate-800/50 cursor-pointer transition"
+                      >
+                        <td className="py-3.5 pr-4">
+                          <div className="flex items-center gap-2">
+                            {v.isCurrentlyActive && (
+                              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                            )}
+                            <span className="font-mono font-bold text-amber-400">{v.visitorId}</span>
+                          </div>
+                          <div className="text-[10px] text-slate-400 mt-0.5">
+                            {v.username ? `@${v.username}` : 'Guest'}
+                            {v.isProxy && (
+                              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9px] font-bold">
+                                VPN/Proxy
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-3 font-semibold text-white">
+                          {v.country}
+                          {v.continent && v.continent !== 'Unknown' && (
+                            <div className="text-[10px] text-slate-400">{v.continent}</div>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-3 text-sky-400 font-semibold">
+                          {v.city}
+                          {v.state && v.state !== 'Unknown' && (
+                            <div className="text-[10px] text-slate-400">{v.state}</div>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-3 text-slate-200">
+                          <div>{v.brand} {v.deviceModel}</div>
+                          <div className="text-[10px] text-slate-400">{v.deviceType} • {v.browserName}</div>
+                        </td>
+                        <td className="py-3.5 px-3 font-mono font-bold text-emerald-400">
+                          {v.filteredVisits}
+                        </td>
+                        <td className="py-3.5 pl-3 text-right text-slate-400 whitespace-nowrap">
+                          {new Date(v.lastVisitAt).toLocaleString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* TAB 2: LIVE ROOMS */}
       {tab === 'rooms' && (
         <div className="space-y-4">
@@ -2903,6 +3441,109 @@ export default function AdminScreen({ adminToken, adminInfo, onLogout, onSession
                         </div>
                       </div>
                     ))}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* COUNTRY INFORMATION POPUP MODAL */}
+      {(countryPopup || countryPopupLoading) && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => !countryPopupLoading && setCountryPopup(null)}
+        >
+          <div
+            className="max-w-xl w-full max-h-[90vh] overflow-y-auto rounded-3xl bg-slate-900 border border-slate-800 p-6 shadow-2xl space-y-5 text-white"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {countryPopupLoading && !countryPopup ? (
+              <div className="py-12 text-center text-sm text-slate-400">Loading country statistics...</div>
+            ) : (
+              <>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="w-11 h-11 rounded-2xl bg-sky-500/15 text-sky-400 flex items-center justify-center shrink-0">
+                      <Globe className="w-6 h-6" />
+                    </div>
+                    <div>
+                      <div className="text-xs font-extrabold uppercase tracking-wider text-sky-400">
+                        {countryPopup.continent} {countryPopup.countryCode ? `• ${countryPopup.countryCode}` : ''}
+                      </div>
+                      <h3 className="font-display text-xl font-black mt-0.5">
+                        {countryPopup.countryName}
+                      </h3>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCountryPopup(null)}
+                    className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
+                  {[
+                    { label: 'Total Visitors', val: countryPopup.totalVisitors, color: 'text-white' },
+                    { label: 'Currently Active', val: countryPopup.currentlyActiveVisitors, color: 'text-emerald-400' },
+                    { label: 'Registered Users', val: countryPopup.registeredUsers, color: 'text-sky-400' },
+                    { label: 'Guest Visitors', val: countryPopup.guestVisitors, color: 'text-amber-300' },
+                    { label: 'Total Website Visits', val: countryPopup.totalVisits, color: 'text-orange-400' },
+                    { label: 'Average Time Spent', val: formatDuration(countryPopup.averageTimeSpentMs), color: 'text-purple-400' },
+                  ].map((item) => (
+                    <div key={item.label} className="p-3 rounded-2xl bg-slate-950/70 border border-slate-800">
+                      <div className="text-[11px] text-slate-400">{item.label}</div>
+                      <div className={`font-display font-black text-base mt-0.5 ${item.color}`}>{item.val}</div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="grid sm:grid-cols-2 gap-3 text-xs">
+                  <div className="p-4 rounded-2xl bg-slate-950/60 border border-slate-800 space-y-2">
+                    <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+                      Most Popular Cities
+                    </div>
+                    {countryPopup.mostPopularCities.length === 0 ? (
+                      <div className="text-slate-500">No city visits recorded from {countryPopup.countryName} yet.</div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {countryPopup.mostPopularCities.map((ct) => (
+                          <div key={ct.city} className="flex items-center justify-between">
+                            <span className="font-semibold text-white">{ct.city}</span>
+                            <span className="font-mono font-bold text-cyan-400">{ct.count} visitor{ct.count === 1 ? '' : 's'}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="p-4 rounded-2xl bg-slate-950/60 border border-slate-800 flex flex-col justify-between space-y-3">
+                    <div>
+                      <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+                        Last Visitor Activity
+                      </div>
+                      <div className="font-semibold text-slate-200 mt-1.5">
+                        {countryPopup.lastVisitorActivity
+                          ? new Date(countryPopup.lastVisitorActivity).toLocaleString()
+                          : 'No recorded activity yet'}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGlobalCountryFilter(countryPopup.countryName);
+                        setGlobalCityFilter('all');
+                        setCountryPopup(null);
+                      }}
+                      className="w-full py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-extrabold text-xs cursor-pointer transition"
+                    >
+                      Filter Dashboard to {countryPopup.countryName}
+                    </button>
                   </div>
                 </div>
               </>
