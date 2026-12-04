@@ -135,6 +135,15 @@ export default function HistoryScreen({ navigate }) {
                 >
                   <div className="space-y-1">
                     <div className="flex items-center gap-2">
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase ${
+                          m.gameType === 'snake_ladders'
+                            ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                            : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {m.gameType === 'snake_ladders' ? 'Snake & Ladders' : 'Ludo'}
+                      </span>
                       <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200">
                         {m.mode}
                       </span>

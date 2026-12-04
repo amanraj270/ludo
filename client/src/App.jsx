@@ -1,9 +1,11 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { createGameState } from '@shared/ludoEngine';
+import { createSnakeLaddersGameState } from '@shared/snakeLaddersEngine';
 import { SettingsProvider } from './context/SettingsContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { SocketProvider, useSocket } from './context/SocketContext';
 import Navbar from './components/Navbar';
+import GameHubScreen from './screens/GameHubScreen';
 import WelcomeScreen from './screens/WelcomeScreen';
 import AuthScreen from './screens/AuthScreen';
 import ModeSelectScreen from './screens/ModeSelectScreen';
@@ -12,6 +14,9 @@ import JoinRoomScreen from './screens/JoinRoomScreen';
 import LobbyScreen from './screens/LobbyScreen';
 import GameBoardScreen from './screens/GameBoardScreen';
 import ResultScreen from './screens/ResultScreen';
+import SnakeLaddersModeScreen from './screens/SnakeLaddersModeScreen';
+import SnakeLaddersBoardScreen from './screens/SnakeLaddersBoardScreen';
+import SnakeLaddersResultScreen from './screens/SnakeLaddersResultScreen';
 import ProfileScreen from './screens/ProfileScreen';
 import HistoryScreen from './screens/HistoryScreen';
 import SettingsScreen from './screens/SettingsScreen';
@@ -295,17 +300,34 @@ function ForcePasswordChangeModal({ user, onChangePassword, onLogout }) {
 
 function AppShell({ onOpenAdmin }) {
   const { user, authToken, activePlayer, changePassword, logout } = useAuth();
-  const { room, connected, joinRoom, rematch, announcement, dismissAnnouncement } = useSocket();
+  const { room, connected, joinRoom, rematch, restartMatch, leaveRoom, announcement, dismissAnnouncement } = useSocket();
 
   const [screen, setScreen] = useState('home');
   const [modeTab, setModeTab] = useState('single');
+  const [slModeTab, setSlModeTab] = useState('online');
+  const [roomGameType, setRoomGameType] = useState('ludo');
   const [authTab, setAuthTab] = useState('login');
   const [resetToken, setResetToken] = useState('');
   const [inviteCode, setInviteCode] = useState('');
+
+  // Independent Ludo game state
   const [localGameState, setLocalGameState] = useState(null);
   const [localConfig, setLocalConfig] = useState(null);
   const [finishedState, setFinishedState] = useState(null);
   const [isOnlineMatch, setIsOnlineMatch] = useState(false);
+
+  // Independent Snake and Ladders game state
+  const [localSLState, setLocalSLState] = useState(null);
+  const [localSLConfig, setLocalSLConfig] = useState(null);
+  const [finishedSLState, setFinishedSLState] = useState(null);
+  const [isOnlineSLMatch, setIsOnlineSLMatch] = useState(false);
+
+  const navHistoryRef = useRef([]);
+  const currentViewRef = useRef({ screen: 'home', modeTab: 'single', authTab: 'login' });
+
+  useEffect(() => {
+    currentViewRef.current = { screen, modeTab, authTab };
+  }, [screen, modeTab, authTab]);
 
   // Automatic non-invasive device detection on website load & user login sync
   useEffect(() => {
@@ -352,13 +374,38 @@ function AppShell({ onOpenAdmin }) {
       onOpenAdmin?.();
       return;
     }
-    if (opts.tab) setModeTab(opts.tab);
+    const cur = currentViewRef.current;
+    if (nextScreen === 'home') {
+      navHistoryRef.current = [];
+    } else if (cur.screen !== nextScreen && !opts.skipHistory) {
+      navHistoryRef.current = [...navHistoryRef.current.slice(-19), { ...cur }];
+    }
+    if (opts.tab) {
+      if (nextScreen === 'sl-modes') setSlModeTab(opts.tab);
+      else setModeTab(opts.tab);
+    }
+    if (opts.gameType) setRoomGameType(opts.gameType);
     if (opts.authTab) setAuthTab(opts.authTab);
     else if (nextScreen === 'auth') setAuthTab('login');
     if (opts.code) setInviteCode(opts.code);
     setScreen(nextScreen);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, [onOpenAdmin]);
+
+  const goBack = useCallback(() => {
+    const prev = navHistoryRef.current[navHistoryRef.current.length - 1];
+    if (!prev) {
+      navHistoryRef.current = [];
+      setScreen('home');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    navHistoryRef.current = navHistoryRef.current.slice(0, -1);
+    if (prev.modeTab) setModeTab(prev.modeTab);
+    if (prev.authTab) setAuthTab(prev.authTab);
+    setScreen(prev.screen || 'home');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
 
   // Support shareable invite links (/?room=ABCDEF) & password reset links (/?resetToken=...)
   useEffect(() => {
@@ -372,14 +419,24 @@ function AppShell({ onOpenAdmin }) {
     const code = params.get('room');
     if (code) {
       const clean = code.trim().toUpperCase();
+      const guessedType = clean.startsWith('SL') ? 'snake_ladders' : 'ludo';
       setInviteCode(clean);
+      setRoomGameType(guessedType);
       setScreen('join-room');
       if (connected) {
         joinRoom(clean)
           .then((res) => {
             window.history.replaceState({}, '', '/');
-            setIsOnlineMatch(true);
-            setScreen(res.room?.status === 'PLAYING' ? 'board' : 'lobby');
+            const isSL = res.room?.gameType === 'snake_ladders';
+            if (isSL) {
+              setRoomGameType('snake_ladders');
+              setIsOnlineSLMatch(true);
+              setScreen(res.room?.status === 'PLAYING' ? 'sl-board' : 'sl-lobby');
+            } else {
+              setRoomGameType('ludo');
+              setIsOnlineMatch(true);
+              setScreen(res.room?.status === 'PLAYING' ? 'board' : 'lobby');
+            }
           })
           .catch(() => {
             // Stay on join-room screen with code prefilled
@@ -388,13 +445,23 @@ function AppShell({ onOpenAdmin }) {
     }
   }, [connected, joinRoom]);
 
-  // Keep online screen synced if room reconnects automatically
+  // Keep online screens synced automatically for both Ludo and Snake & Ladders
   useEffect(() => {
-    if (room && (screen === 'lobby' || screen === 'board')) {
+    if (!room) return;
+    if (room.gameType === 'snake_ladders') {
+      if (['sl-lobby', 'sl-board', 'sl-result'].includes(screen)) {
+        setIsOnlineSLMatch(true);
+        if (room.status === 'WAITING' && (screen === 'sl-board' || screen === 'sl-result')) {
+          setScreen('sl-lobby');
+        } else if (room.status === 'PLAYING' && (screen === 'sl-lobby' || screen === 'sl-result')) {
+          setScreen('sl-board');
+        }
+      }
+    } else if (['lobby', 'board', 'result'].includes(screen)) {
       setIsOnlineMatch(true);
-      if (room.status === 'WAITING' && screen === 'board') {
+      if (room.status === 'WAITING' && (screen === 'board' || screen === 'result')) {
         setScreen('lobby');
-      } else if (room.status === 'PLAYING' && screen === 'lobby') {
+      } else if (room.status === 'PLAYING' && (screen === 'lobby' || screen === 'result')) {
         setScreen('board');
       }
     }
@@ -454,6 +521,70 @@ function AppShell({ onOpenAdmin }) {
     setScreen('modes');
   }, []);
 
+  // Snake and Ladders isolated lifecycle handlers
+  const startLocalSLGame = useCallback(({ mode, players }) => {
+    setIsOnlineSLMatch(false);
+    setLocalSLConfig({ mode, players });
+    setLocalSLState(createSnakeLaddersGameState({ mode, players }));
+    setFinishedSLState(null);
+    setScreen('sl-board');
+  }, []);
+
+  const handleSLMatchFinished = useCallback((finalState) => {
+    setFinishedSLState(finalState);
+    setScreen('sl-result');
+  }, []);
+
+  const handleSLPlayAgainLocal = useCallback(() => {
+    if (localSLConfig) {
+      startLocalSLGame(localSLConfig);
+    } else {
+      setScreen('sl-modes');
+    }
+  }, [localSLConfig, startLocalSLGame]);
+
+  const handleSLPlayAgainOnline = useCallback(
+    async (isHost) => {
+      if (isHost) {
+        await restartMatch();
+        setScreen('sl-board');
+      } else {
+        await rematch();
+        setScreen('sl-lobby');
+      }
+    },
+    [restartMatch, rematch]
+  );
+
+  const handleSLReturnLobbyOnline = useCallback(async () => {
+    if (isOnlineSLMatch || room?.gameType === 'snake_ladders') {
+      try {
+        await rematch();
+        setScreen('sl-lobby');
+      } catch {
+        setScreen('sl-modes', { tab: 'online' });
+      }
+    } else {
+      setScreen('sl-modes', { tab: 'local' });
+    }
+  }, [isOnlineSLMatch, room?.gameType, rematch]);
+
+  const handleSLExitMatch = useCallback(() => {
+    setLocalSLState(null);
+    setIsOnlineSLMatch(false);
+    setScreen('sl-modes');
+  }, []);
+
+  const handleSLResultGoHome = useCallback(async () => {
+    if (isOnlineSLMatch && room?.gameType === 'snake_ladders') {
+      await leaveRoom();
+    }
+    setLocalSLState(null);
+    setFinishedSLState(null);
+    setIsOnlineSLMatch(false);
+    setScreen('home');
+  }, [isOnlineSLMatch, room?.gameType, leaveRoom]);
+
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors duration-200 flex flex-col">
       <Navbar screen={screen} navigate={navigate} />
@@ -479,7 +610,8 @@ function AppShell({ onOpenAdmin }) {
       )}
 
       <main className="flex-1">
-        {screen === 'home' && (
+        {screen === 'home' && <GameHubScreen navigate={navigate} />}
+        {screen === 'ludo-home' && (
           <WelcomeScreen navigate={navigate} onQuickSingle={handleQuickSingle} />
         )}
         {screen === 'auth' && (
@@ -497,12 +629,15 @@ function AppShell({ onOpenAdmin }) {
             onStartLocalGame={startLocalGame}
           />
         )}
-        {screen === 'create-room' && <CreateRoomScreen navigate={navigate} />}
+        {screen === 'create-room' && (
+          <CreateRoomScreen gameType={roomGameType} navigate={navigate} />
+        )}
         {screen === 'join-room' && (
-          <JoinRoomScreen initialCode={inviteCode} navigate={navigate} />
+          <JoinRoomScreen initialCode={inviteCode} gameType={roomGameType} navigate={navigate} />
         )}
         {screen === 'lobby' && (
           <LobbyScreen
+            gameType="ludo"
             navigate={(s, opts) => {
               if (s === 'board') setIsOnlineMatch(true);
               navigate(s, opts);
@@ -511,7 +646,7 @@ function AppShell({ onOpenAdmin }) {
         )}
         {screen === 'board' && (
           <GameBoardScreen
-            isOnline={isOnlineMatch || Boolean(room && room.status === 'PLAYING')}
+            isOnline={isOnlineMatch || Boolean(room && room.gameType !== 'snake_ladders' && room.status === 'PLAYING')}
             localState={localGameState}
             setLocalState={setLocalGameState}
             onMatchFinished={handleMatchFinished}
@@ -527,6 +662,46 @@ function AppShell({ onOpenAdmin }) {
             navigate={navigate}
           />
         )}
+
+        {/* Snake and Ladders Routes */}
+        {screen === 'sl-modes' && (
+          <SnakeLaddersModeScreen
+            initialTab={slModeTab}
+            navigate={navigate}
+            onBack={goBack}
+            onStartLocalGame={startLocalSLGame}
+          />
+        )}
+        {screen === 'sl-lobby' && (
+          <LobbyScreen
+            gameType="snake_ladders"
+            navigate={(s, opts) => {
+              if (s === 'sl-board') setIsOnlineSLMatch(true);
+              navigate(s, opts);
+            }}
+          />
+        )}
+        {screen === 'sl-board' && (
+          <SnakeLaddersBoardScreen
+            isOnline={isOnlineSLMatch || Boolean(room && room.gameType === 'snake_ladders' && room.status === 'PLAYING')}
+            localState={localSLState}
+            setLocalState={setLocalSLState}
+            onRestartLocal={handleSLPlayAgainLocal}
+            onMatchFinished={handleSLMatchFinished}
+            onExitMatch={handleSLExitMatch}
+          />
+        )}
+        {screen === 'sl-result' && (
+          <SnakeLaddersResultScreen
+            finishedState={finishedSLState}
+            isOnline={isOnlineSLMatch}
+            onPlayAgainLocal={handleSLPlayAgainLocal}
+            onPlayAgainOnline={handleSLPlayAgainOnline}
+            onReturnLobbyOnline={handleSLReturnLobbyOnline}
+            onGoHome={handleSLResultGoHome}
+          />
+        )}
+
         {screen === 'profile' && <ProfileScreen navigate={navigate} />}
         {screen === 'history' && <HistoryScreen navigate={navigate} />}
         {screen === 'settings' && <SettingsScreen />}

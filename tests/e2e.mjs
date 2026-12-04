@@ -1578,15 +1578,147 @@ async function run() {
     assert.equal(lastStatus, 429);
     console.log('✓ Brute-force login lockout (429) verified');
 
+    // Snake and Ladders Real-Time Multiplayer, Anti-Cheat, Sync, Restart, Reconnect & Random Matchmaking
+    const sl1 = io(BASE, { transports: ['websocket'] });
+    const sl2 = io(BASE, { transports: ['websocket'] });
+    await Promise.all([
+      new Promise((r) => sl1.on('connect', r)),
+      new Promise((r) => sl2.on('connect', r)),
+    ]);
+
+    const slP1 = { id: `sl-p1-${uniq}`, name: 'SnakeHost', avatar: 'crown' };
+    const slP2 = { id: `sl-p2-${uniq}`, name: 'SnakeGuest', avatar: 'fox' };
+
+    const slCreateRes = await emitAck(sl1, 'room:create', {
+      gameType: 'snake_ladders',
+      roomName: 'S&L Private E2E',
+      isPrivate: true,
+      maxPlayers: 2,
+      turnTimerSeconds: 20,
+      player: slP1,
+    });
+    assert.ok(slCreateRes.room?.code?.startsWith('SL'), 'S&L room code should carry SL prefix');
+    assert.equal(slCreateRes.room.gameType, 'snake_ladders');
+    const slCode = slCreateRes.room.code;
+
+    // Cross-game isolation: joining an SL room as Ludo is rejected
+    const crossGameJoin = await emitAck(sl2, 'room:join', {
+      code: slCode,
+      gameType: 'ludo',
+      player: slP2,
+    });
+    assert.ok(crossGameJoin.error);
+
+    // Player 2 joins S&L room properly, marks ready, host starts match
+    const slJoinRes = await emitAck(sl2, 'room:join', {
+      code: slCode,
+      gameType: 'snake_ladders',
+      player: slP2,
+    });
+    assert.equal(slJoinRes.room.players.length, 2);
+    await emitAck(sl2, 'room:toggle_ready');
+    const slStartRes = await emitAck(sl1, 'room:start');
+    assert.equal(slStartRes.ok, true);
+
+    // Out-of-turn roll rejected
+    const slCheat = await emitAck(sl2, 'game:roll');
+    assert.ok(slCheat.error);
+
+    // Synchronized roll received identically on both sockets
+    const slSyncPromise = new Promise((resolve) => {
+      const onState = (rm) => {
+        if (rm?.code === slCode && rm?.gameState?.turnNumber >= 2) {
+          sl2.off('room:state', onState);
+          resolve(rm);
+        }
+      };
+      sl2.on('room:state', onState);
+    });
+    const slRoll1 = await emitAck(sl1, 'game:roll');
+    assert.equal(slRoll1.ok, true);
+    assert.equal(slRoll1.event.type, 'SL_MOVED');
+    const slSyncedState = await slSyncPromise;
+    assert.equal(slSyncedState.gameState.players[0].position, slRoll1.event.finalPos);
+
+    // Non-host restart rejected, Host restart resets positions to 0
+    const nonHostRestart = await emitAck(sl2, 'room:restart');
+    assert.ok(nonHostRestart.error);
+    const hostRestart = await emitAck(sl1, 'room:restart');
+    assert.equal(hostRestart.ok, true);
+
+    // Disconnect & Reconnect on S&L match
+    sl2.disconnect();
+    await new Promise((r) => setTimeout(r, 200));
+    const sl2Re = io(BASE, { transports: ['websocket'] });
+    await new Promise((r) => sl2Re.on('connect', r));
+    const slReJoin = await emitAck(sl2Re, 'room:join', { code: slCode, player: slP2 });
+    assert.equal(slReJoin.reconnected, true);
+    assert.equal(slReJoin.room.gameType, 'snake_ladders');
+    assert.equal(slReJoin.room.status, 'PLAYING');
+    assert.equal(slReJoin.room.gameState.players[0].position, 0);
+
+    // Play Again / Return to Lobby (rematch) preserves same room
+    const slRematchRes = await emitAck(sl1, 'room:rematch');
+    assert.equal(slRematchRes.ok, true);
+    sl1.disconnect();
+    sl2Re.disconnect();
+
+    // Random Players Matchmaking auto-matches & auto-starts 2-player S&L match
+    const rndA = io(BASE, { transports: ['websocket'] });
+    const rndB = io(BASE, { transports: ['websocket'] });
+    await Promise.all([
+      new Promise((r) => rndA.on('connect', r)),
+      new Promise((r) => rndB.on('connect', r)),
+    ]);
+
+    const autoStartPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Random matchmaking did not auto-start')), 5000);
+      const onState = (rm) => {
+        if (rm?.gameType === 'snake_ladders' && rm?.status === 'PLAYING' && rm.players.length === 2) {
+          clearTimeout(timer);
+          rndA.off('room:state', onState);
+          resolve(rm);
+        }
+      };
+      rndA.on('room:state', onState);
+    });
+
+    const rndWaitRes = await emitAck(rndA, 'room:find_random', {
+      gameType: 'snake_ladders',
+      maxPlayers: 2,
+      turnTimerSeconds: 20,
+      player: { id: `sl-rndA-${uniq}`, name: 'RandomA', avatar: 'dragon' },
+    });
+    assert.equal(rndWaitRes.room.gameType, 'snake_ladders');
+    assert.equal(rndWaitRes.room.players.length, 1);
+
+    const rndJoinRes = await emitAck(rndB, 'room:find_random', {
+      gameType: 'snake_ladders',
+      maxPlayers: 2,
+      turnTimerSeconds: 20,
+      player: { id: `sl-rndB-${uniq}`, name: 'RandomB', avatar: 'star' },
+    });
+    assert.equal(rndJoinRes.matched, true);
+    assert.equal(rndJoinRes.room.code, rndWaitRes.room.code);
+    assert.equal(rndJoinRes.room.players.length, 2);
+
+    const startedRandomRoom = await autoStartPromise;
+    assert.equal(startedRandomRoom.gameState.gameType, 'snake_ladders');
+    assert.equal(startedRandomRoom.status, 'PLAYING');
+    rndA.disconnect();
+    rndB.disconnect();
+    console.log('✓ Snake and Ladders online multiplayer, isolation, sync, restart, reconnect & random matchmaking verified');
+
     s1.disconnect();
     s2Re.disconnect();
     console.log('ALL E2E CHECKS PASSED');
   } finally {
+    proc.kill();
+    await new Promise((r) => setTimeout(r, 150));
     clearLoginAttempts('admin-login:::ffff:127.0.0.1');
     clearLoginAttempts('admin-login:127.0.0.1');
     clearLoginAttempts('admin-recovery:::ffff:127.0.0.1');
     clearLoginAttempts('admin-recovery:127.0.0.1');
-    proc.kill();
     if (stderr) console.error('Server stderr:', stderr);
   }
 }

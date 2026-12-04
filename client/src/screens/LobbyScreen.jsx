@@ -19,7 +19,7 @@ import AvatarBadge from '../components/AvatarBadge';
 import ChatPanel from '../components/ChatPanel';
 import { soundManager } from '../utils/soundManager';
 
-export default function LobbyScreen({ navigate }) {
+export default function LobbyScreen({ gameType = 'ludo', navigate }) {
   const {
     room,
     chatMessages,
@@ -38,15 +38,18 @@ export default function LobbyScreen({ navigate }) {
   const [error, setError] = useState('');
   const [botDiff, setBotDiff] = useState('medium');
 
+  const resolvedGameType = room?.gameType || gameType;
+  const isSL = resolvedGameType === 'snake_ladders';
+
   useEffect(() => {
     if (!room) {
-      navigate('modes', { tab: 'online' });
+      navigate(gameType === 'snake_ladders' ? 'sl-modes' : 'modes', { tab: 'online' });
       return;
     }
     if (room.status === 'PLAYING') {
-      navigate('board');
+      navigate(room.gameType === 'snake_ladders' ? 'sl-board' : 'board');
     }
-  }, [room, navigate]);
+  }, [room, gameType, navigate]);
 
   if (!room) return null;
 
@@ -74,8 +77,8 @@ export default function LobbyScreen({ navigate }) {
     if (navigator.share) {
       try {
         await navigator.share({
-          title: 'Join my Ludo Royale match!',
-          text: `Use room code ${room.code} to join my Ludo game.`,
+          title: isSL ? 'Join my Snake and Ladders match!' : 'Join my Ludo Royale match!',
+          text: `Use room code ${room.code} to join my ${isSL ? 'Snake and Ladders' : 'Ludo'} game.`,
           url: inviteUrl,
         });
         return;
@@ -100,7 +103,16 @@ export default function LobbyScreen({ navigate }) {
       {/* Top Room Header */}
       <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold ${
+                isSL
+                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                  : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {isSL ? '🐍🪜 Snake and Ladders' : '🎲 Ludo'}
+            </span>
             <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-500/15 text-sky-600 dark:text-sky-400">
               {room.isPrivate ? <Lock className="w-3 h-3" /> : <Globe className="w-3 h-3" />}
               {room.isPrivate ? 'Private' : 'Public'}
@@ -118,6 +130,7 @@ export default function LobbyScreen({ navigate }) {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             onClick={copyCode}
+            data-testid="lobby-copy-code-btn"
             className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-amber-500 transition cursor-pointer"
           >
             <span className="text-xs font-bold text-slate-500 dark:text-slate-400">CODE:</span>
@@ -129,6 +142,7 @@ export default function LobbyScreen({ navigate }) {
 
           <button
             onClick={copyLink}
+            data-testid="lobby-copy-link-btn"
             className="flex items-center gap-1.5 px-4 py-2.5 rounded-2xl bg-sky-500/15 text-sky-600 dark:text-sky-400 font-bold text-xs hover:bg-sky-500/25 transition cursor-pointer"
           >
             {copiedLink ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
@@ -137,6 +151,7 @@ export default function LobbyScreen({ navigate }) {
 
           <button
             onClick={shareInvite}
+            data-testid="lobby-share-btn"
             className="p-2.5 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition cursor-pointer"
             title="Share invite"
           >
@@ -146,14 +161,31 @@ export default function LobbyScreen({ navigate }) {
           <button
             onClick={() => handleAction(async () => {
               await leaveRoom();
-              navigate('modes', { tab: 'online' });
+              navigate(isSL ? 'sl-modes' : 'modes', { tab: 'online' });
             })}
+            data-testid="lobby-leave-btn"
             className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-2xl bg-rose-500/10 text-rose-500 font-bold text-xs hover:bg-rose-500/20 transition cursor-pointer"
           >
-            <LogOut className="w-4 h-4" /> Leave
+            <LogOut className="w-4 h-4" /> Leave Room
           </button>
         </div>
       </div>
+
+      {room.autoMatch && room.players.length < room.maxPlayers && (
+        <div className="rounded-2xl bg-emerald-500/10 border border-emerald-500/30 p-4 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm font-bold text-emerald-700 dark:text-emerald-300">
+          <div className="flex items-center gap-2.5">
+            <span className="w-3 h-3 rounded-full bg-emerald-500 animate-ping" />
+            <span>
+              Searching for opponents ({room.players.length}/{room.maxPlayers} joined) — match starts automatically when filled!
+            </span>
+          </div>
+          {isHost && room.players.length >= 2 && (
+            <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+              Or click Start below anytime
+            </span>
+          )}
+        </div>
+      )}
 
       {error && (
         <div className="flex items-center gap-2 p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-500 text-xs font-bold">

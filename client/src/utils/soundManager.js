@@ -126,6 +126,21 @@ class SoundManager {
     this.playTone({ freq: 740, type: 'sine', duration: 0.09, gain: 0.1, slideTo: 980 });
   }
 
+  playLadderClimb() {
+    [440, 523.25, 659.25, 783.99, 1046.5].forEach((f, idx) => {
+      this.playTone({ freq: f, type: 'triangle', duration: 0.12, gain: 0.17, delay: idx * 0.075 });
+    });
+  }
+
+  playSnakeSlide() {
+    this.playTone({ freq: 620, type: 'sawtooth', duration: 0.28, gain: 0.15, slideTo: 165 });
+    this.playTone({ freq: 340, type: 'sine', duration: 0.25, gain: 0.14, delay: 0.16, slideTo: 110 });
+  }
+
+  playOvershoot() {
+    this.playTone({ freq: 320, type: 'triangle', duration: 0.12, gain: 0.13, slideTo: 220 });
+  }
+
   startMusic() {
     this.stopMusic();
     if (!this.musicEnabled) return;

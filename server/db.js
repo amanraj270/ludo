@@ -16,6 +16,7 @@ const db = new DatabaseSync(dbPath);
 // Initialize schema
 db.exec(`
   PRAGMA journal_mode = WAL;
+  PRAGMA busy_timeout = 5000;
 
   CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
@@ -338,6 +339,11 @@ if (!deviceColumns.has('ip_masked')) {
 if (!deviceColumns.has('exact_model')) {
   db.exec(`ALTER TABLE visitor_devices ADD COLUMN exact_model TEXT NOT NULL DEFAULT 'Exact Model Not Available'`);
 }
+
+const matchColumns = new Set(db.prepare(`PRAGMA table_info(matches)`).all().map((c) => c.name));
+if (!matchColumns.has('game_type')) {
+  db.exec(`ALTER TABLE matches ADD COLUMN game_type TEXT NOT NULL DEFAULT 'ludo'`);
+}
 if (!deviceColumns.has('user_agent')) {
   db.exec(`ALTER TABLE visitor_devices ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''`);
 }
@@ -627,13 +633,26 @@ export function updateUserProfile(id, { displayName, avatar }) {
   return getUserById(id);
 }
 
-export function recordMatchResult({ id, mode, roomCode = null, winnerId, winnerName, winnerColor, players, rankings, durationSeconds }) {
+export function recordMatchResult({
+  id,
+  gameType = 'ludo',
+  mode,
+  roomCode = null,
+  winnerId,
+  winnerName,
+  winnerColor,
+  players,
+  rankings,
+  durationSeconds,
+}) {
   const now = Date.now();
+  const cleanGameType = gameType === 'snake_ladders' ? 'snake_ladders' : 'ludo';
   db.prepare(`
-    INSERT INTO matches (id, mode, room_code, winner_id, winner_name, winner_color, players_json, rankings_json, duration_seconds, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO matches (id, game_type, mode, room_code, winner_id, winner_name, winner_color, players_json, rankings_json, duration_seconds, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
+    cleanGameType,
     mode,
     roomCode,
     winnerId || null,
@@ -684,6 +703,7 @@ export function getMatchHistoryForUser(userId, limit = 30) {
 
   const parsed = rows.map((row) => ({
     id: row.id,
+    gameType: row.game_type || 'ludo',
     mode: row.mode,
     roomCode: row.room_code,
     winnerId: row.winner_id,
@@ -1588,6 +1608,7 @@ export function getAllMatchesForAdmin(limit = 100) {
   `).all(limit);
   return rows.map((row) => ({
     id: row.id,
+    gameType: row.game_type || 'ludo',
     mode: row.mode,
     roomCode: row.room_code,
     winnerId: row.winner_id,

@@ -3,8 +3,9 @@ import { KeyRound, RefreshCw, Globe, Users, ArrowLeft, AlertCircle } from 'lucid
 import { useSocket } from '../context/SocketContext';
 import { soundManager } from '../utils/soundManager';
 
-export default function JoinRoomScreen({ initialCode = '', navigate }) {
+export default function JoinRoomScreen({ initialCode = '', gameType = 'ludo', navigate }) {
   const { joinRoom, publicRooms, refreshPublicRooms, connected } = useSocket();
+  const isSL = gameType === 'snake_ladders';
   const [code, setCode] = useState(initialCode);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -14,24 +15,27 @@ export default function JoinRoomScreen({ initialCode = '', navigate }) {
   }, [initialCode]);
 
   useEffect(() => {
-    refreshPublicRooms();
-  }, [refreshPublicRooms]);
+    refreshPublicRooms(gameType);
+  }, [refreshPublicRooms, gameType]);
+
+  const filteredRooms = publicRooms.filter((r) => (r.gameType || 'ludo') === gameType);
 
   const handleJoin = async (targetCode) => {
     const clean = String(targetCode || code).trim().toUpperCase();
     if (!clean || clean.length < 4) {
-      setError('Please enter a valid 6-character room code.');
+      setError('Please enter a valid room code.');
       return;
     }
     setError('');
     setBusy(true);
     soundManager.playClick();
     try {
-      const res = await joinRoom(clean);
+      const res = await joinRoom(clean, gameType);
+      const roomIsSL = res.room?.gameType === 'snake_ladders' || isSL;
       if (res.room?.status === 'PLAYING') {
-        navigate('board');
+        navigate(roomIsSL ? 'sl-board' : 'board');
       } else {
-        navigate('lobby');
+        navigate(roomIsSL ? 'sl-lobby' : 'lobby');
       }
     } catch (err) {
       setError(err.message || 'Unable to join room');
@@ -45,11 +49,11 @@ export default function JoinRoomScreen({ initialCode = '', navigate }) {
       <button
         onClick={() => {
           soundManager.playClick();
-          navigate('modes', { tab: 'online' });
+          navigate(isSL ? 'sl-modes' : 'modes', { tab: 'online' });
         }}
         className="inline-flex items-center gap-1.5 text-sm font-bold text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
       >
-        <ArrowLeft className="w-4 h-4" /> Back to Modes
+        <ArrowLeft className="w-4 h-4" /> Back to {isSL ? 'Snake & Ladders' : 'Modes'}
       </button>
 
       {/* Join by Code Card */}
@@ -113,7 +117,7 @@ export default function JoinRoomScreen({ initialCode = '', navigate }) {
             type="button"
             onClick={() => {
               soundManager.playClick();
-              refreshPublicRooms();
+              refreshPublicRooms(gameType);
             }}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition cursor-pointer"
           >
@@ -121,13 +125,13 @@ export default function JoinRoomScreen({ initialCode = '', navigate }) {
           </button>
         </div>
 
-        {publicRooms.length === 0 ? (
+        {filteredRooms.length === 0 ? (
           <div className="text-center py-8 space-y-3">
             <p className="text-sm text-slate-500 dark:text-slate-400">
               No open public rooms right now. Create one and invite friends!
             </p>
             <button
-              onClick={() => navigate('create-room')}
+              onClick={() => navigate('create-room', { gameType })}
               className="px-4 py-2 rounded-xl bg-sky-500/15 text-sky-600 dark:text-sky-400 font-bold text-xs hover:bg-sky-500/25 transition cursor-pointer"
             >
               + Create Public Room
@@ -135,7 +139,7 @@ export default function JoinRoomScreen({ initialCode = '', navigate }) {
           </div>
         ) : (
           <div className="space-y-2.5">
-            {publicRooms.map((r) => (
+            {filteredRooms.map((r) => (
               <div
                 key={r.code}
                 className="flex items-center justify-between gap-3 p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700"

@@ -8,6 +8,10 @@ import {
   chooseAIMove,
 } from '../shared/ludoEngine.js';
 import {
+  createSnakeLaddersGameState,
+  applySnakeLaddersRoll,
+} from '../shared/snakeLaddersEngine.js';
+import {
   saveRoomSnapshot,
   loadActiveRooms,
   deleteSavedRoom,
@@ -16,15 +20,23 @@ import {
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
-function generateRoomCode(existing) {
-  for (let attempt = 0; attempt < 25; attempt++) {
-    let code = '';
-    for (let i = 0; i < 6; i++) {
+function normalizeGameType(gameType) {
+  return gameType === 'snake_ladders' ? 'snake_ladders' : 'ludo';
+}
+
+function generateRoomCode(existing, gameType = 'ludo') {
+  const isSL = normalizeGameType(gameType) === 'snake_ladders';
+  for (let attempt = 0; attempt < 30; attempt++) {
+    let code = isSL ? 'SL' : '';
+    const len = isSL ? 4 : 6;
+    for (let i = 0; i < len; i++) {
       code += CODE_CHARS[crypto.randomInt(0, CODE_CHARS.length)];
     }
+    if (!isSL && code.startsWith('SL')) continue;
     if (!existing.has(code)) return code;
   }
-  return crypto.randomBytes(3).toString('hex').toUpperCase();
+  const fallbackHex = crypto.randomBytes(2).toString('hex').toUpperCase();
+  return isSL ? `SL${fallbackHex}` : `LD${fallbackHex}`;
 }
 
 export class RoomManager {
@@ -51,9 +63,13 @@ export class RoomManager {
             connected: p.isAI ? true : false,
           }));
         }
+        snap.gameType = normalizeGameType(
+          snap.gameType || snap.gameState?.gameType || (String(snap.code || '').startsWith('SL') ? 'snake_ladders' : 'ludo')
+        );
         snap.actionLock = false;
         snap.turnTimerHandle = null;
         snap.aiTimerHandle = null;
+        snap.autoStartTimerHandle = null;
         this.rooms.set(snap.code, snap);
         if (snap.status === 'PLAYING' && snap.gameState?.phase !== 'FINISHED') {
           this.scheduleTurnTimer(snap);
@@ -70,6 +86,8 @@ export class RoomManager {
   serializeRoom(room) {
     return {
       code: room.code,
+      gameType: room.gameType || 'ludo',
+      autoMatch: Boolean(room.autoMatch),
       name: room.name,
       isPrivate: room.isPrivate,
       maxPlayers: room.maxPlayers,
@@ -102,13 +120,18 @@ export class RoomManager {
     }
   }
 
-  getPublicRooms() {
+  getPublicRooms(gameType = null) {
+    const filterType = gameType ? normalizeGameType(gameType) : null;
     const list = [];
     for (const room of this.rooms.values()) {
+      const rType = room.gameType || 'ludo';
+      if (filterType && rType !== filterType) continue;
       if (!room.isPrivate && room.status === 'WAITING' && room.players.length < room.maxPlayers) {
         const host = room.players.find((p) => p.id === room.hostId);
         list.push({
           code: room.code,
+          gameType: rType,
+          autoMatch: Boolean(room.autoMatch),
           name: room.name,
           hostName: host?.name || 'Host',
           playerCount: room.players.length,
@@ -143,10 +166,22 @@ export class RoomManager {
     return 'red';
   }
 
-  createRoom(socket, { roomName, isPrivate = true, maxPlayers = 4, turnTimerSeconds = 25, player }) {
+  createRoom(
+    socket,
+    {
+      gameType = 'ludo',
+      autoMatch = false,
+      roomName,
+      isPrivate = true,
+      maxPlayers = 4,
+      turnTimerSeconds = 25,
+      player,
+    }
+  ) {
     this.leaveCurrentRoom(socket, true);
 
-    const code = generateRoomCode(this.rooms);
+    const cleanGameType = normalizeGameType(gameType);
+    const code = generateRoomCode(this.rooms, cleanGameType);
     const clampedMax = Math.min(4, Math.max(2, Number(maxPlayers) || 4));
     const clampedTimer = Math.min(60, Math.max(10, Number(turnTimerSeconds) || 25));
 
@@ -163,7 +198,9 @@ export class RoomManager {
 
     const room = {
       code,
-      name: (roomName || `${hostPlayer.name}'s Room`).trim().slice(0, 32),
+      gameType: cleanGameType,
+      autoMatch: Boolean(autoMatch),
+      name: (roomName || `${hostPlayer.name}'s Room`).trim().slice(0, 36),
       isPrivate: Boolean(isPrivate),
       maxPlayers: clampedMax,
       turnTimerSeconds: clampedTimer,
@@ -175,13 +212,16 @@ export class RoomManager {
         {
           id: crypto.randomUUID(),
           system: true,
-          text: `Room ${code} created. Share the code or invite link with friends!`,
+          text: autoMatch
+            ? `Searching for opponents in ${cleanGameType === 'snake_ladders' ? 'Snake and Ladders' : 'Ludo'} room ${code}...`
+            : `Room ${code} created. Share the code or invite link with friends!`,
           timestamp: Date.now(),
         },
       ],
       turnDeadline: null,
       turnTimerHandle: null,
       aiTimerHandle: null,
+      autoStartTimerHandle: null,
       actionLock: false,
       startedAt: null,
       createdAt: Date.now(),
@@ -195,7 +235,59 @@ export class RoomManager {
     return { room: this.serializeRoom(room) };
   }
 
-  joinRoom(socket, { code, player }) {
+  findRandomRoom(socket, { gameType = 'ludo', maxPlayers = 2, turnTimerSeconds = 25, player }) {
+    const cleanGameType = normalizeGameType(gameType);
+    const desiredMax = Math.min(4, Math.max(2, Number(maxPlayers) || 2));
+
+    const candidates = [];
+    for (const room of this.rooms.values()) {
+      if (
+        (room.gameType || 'ludo') === cleanGameType &&
+        !room.isPrivate &&
+        room.status === 'WAITING' &&
+        room.players.length < room.maxPlayers &&
+        !room.players.some((p) => p.id === player.id)
+      ) {
+        candidates.push(room);
+      }
+    }
+
+    // Prefer matchmaking rooms first, matching capacity, then most filled lobbies
+    candidates.sort((a, b) => {
+      const aMatchCap = a.maxPlayers === desiredMax ? 1 : 0;
+      const bMatchCap = b.maxPlayers === desiredMax ? 1 : 0;
+      if (bMatchCap !== aMatchCap) return bMatchCap - aMatchCap;
+      if (b.players.length !== a.players.length) return b.players.length - a.players.length;
+      return a.createdAt - b.createdAt;
+    });
+
+    if (candidates.length > 0) {
+      const target = candidates[0];
+      const joined = this.joinRoom(socket, {
+        code: target.code,
+        gameType: cleanGameType,
+        player,
+        markReady: true,
+      });
+      if (!joined.error) {
+        return { ...joined, matched: true };
+      }
+    }
+
+    const label = cleanGameType === 'snake_ladders' ? 'Snake & Ladders Quick Match' : 'Ludo Quick Match';
+    const created = this.createRoom(socket, {
+      gameType: cleanGameType,
+      autoMatch: true,
+      roomName: label,
+      isPrivate: false,
+      maxPlayers: desiredMax,
+      turnTimerSeconds,
+      player,
+    });
+    return { ...created, matched: false, searching: true };
+  }
+
+  joinRoom(socket, { code, gameType = null, player, markReady = false }) {
     const cleanCode = String(code || '').trim().toUpperCase();
     const room = this.rooms.get(cleanCode);
     if (!room) {
@@ -230,6 +322,13 @@ export class RoomManager {
       return { room: this.serializeRoom(room), reconnected: true };
     }
 
+    if (gameType && (room.gameType || 'ludo') !== normalizeGameType(gameType)) {
+      const actualLabel = room.gameType === 'snake_ladders' ? 'Snake and Ladders' : 'Ludo';
+      return {
+        error: `Room "${cleanCode}" is a ${actualLabel} match. Open ${actualLabel} to join it!`,
+      };
+    }
+
     if (room.status !== 'WAITING') {
       return { error: 'This match has already started.' };
     }
@@ -244,7 +343,7 @@ export class RoomManager {
       name: player.name || `Player ${room.players.length + 1}`,
       avatar: player.avatar || 'rocket',
       color: this.pickNextColor(room),
-      ready: false,
+      ready: Boolean(markReady || room.autoMatch),
       isAI: false,
       connected: true,
       socketId: socket.id,
@@ -262,6 +361,21 @@ export class RoomManager {
     this.socketToPlayer.set(socket.id, { roomCode: cleanCode, playerId: newPlayer.id });
     this.broadcastRoomState(room);
     this.broadcastPublicRooms();
+
+    // Auto-start public matchmaking room once target player count is reached
+    if (room.autoMatch && room.players.length >= room.maxPlayers) {
+      room.players.forEach((p) => {
+        p.ready = true;
+      });
+      if (room.autoStartTimerHandle) clearTimeout(room.autoStartTimerHandle);
+      room.autoStartTimerHandle = setTimeout(() => {
+        room.autoStartTimerHandle = null;
+        if (room.status === 'WAITING' && room.players.length >= 2) {
+          this.startMatchInternal(room);
+        }
+      }, 650);
+    }
+
     return { room: this.serializeRoom(room) };
   }
 
@@ -349,6 +463,37 @@ export class RoomManager {
     return { ok: true };
   }
 
+  buildInitialGameState(room) {
+    const cfg = {
+      mode: 'online',
+      roomCode: room.code,
+      players: room.players,
+      turnTimerSeconds: room.turnTimerSeconds,
+    };
+    return (room.gameType || 'ludo') === 'snake_ladders'
+      ? createSnakeLaddersGameState(cfg)
+      : createGameState(cfg);
+  }
+
+  startMatchInternal(room) {
+    this.clearTimers(room);
+    room.status = 'PLAYING';
+    room.startedAt = Date.now();
+    room.gameState = this.buildInitialGameState(room);
+
+    room.chat.push({
+      id: crypto.randomUUID(),
+      system: true,
+      text: 'Match started! Good luck everyone!',
+      timestamp: Date.now(),
+    });
+
+    this.scheduleTurnTimer(room);
+    this.broadcastRoomState(room);
+    this.broadcastPublicRooms();
+    this.maybeTriggerAITurn(room);
+  }
+
   startMatch(socket) {
     const ref = this.socketToPlayer.get(socket.id);
     if (!ref) return { error: 'Not in a room' };
@@ -363,23 +508,36 @@ export class RoomManager {
       return { error: `Waiting for ${notReady.map((p) => p.name).join(', ')} to mark Ready.` };
     }
 
+    this.startMatchInternal(room);
+    return { ok: true };
+  }
+
+  restartMatch(socket) {
+    const ref = this.socketToPlayer.get(socket.id);
+    if (!ref) return { error: 'Not in a room' };
+    const room = this.rooms.get(ref.roomCode);
+    if (!room) return { error: 'Room not found' };
+    if (room.hostId !== ref.playerId) return { error: 'Only the host can restart the game' };
+    if (room.players.length < 2) return { error: 'Need at least 2 players to play' };
+
+    const host = room.players.find((p) => p.id === room.hostId);
+    this.clearTimers(room);
     room.status = 'PLAYING';
     room.startedAt = Date.now();
-    room.gameState = createGameState({
-      mode: 'online',
-      roomCode: room.code,
-      players: room.players,
-      turnTimerSeconds: room.turnTimerSeconds,
-    });
+    room.gameState = this.buildInitialGameState(room);
 
     room.chat.push({
       id: crypto.randomUUID(),
       system: true,
-      text: 'Match started! Good luck everyone!',
+      text: `${host?.name || 'Host'} restarted the match!`,
       timestamp: Date.now(),
     });
 
     this.scheduleTurnTimer(room);
+    this.io.to(room.code).emit('game:event', {
+      type: 'MATCH_RESTARTED',
+      message: `${host?.name || 'Host'} started a fresh round!`,
+    });
     this.broadcastRoomState(room);
     this.broadcastPublicRooms();
     this.maybeTriggerAITurn(room);
@@ -418,6 +576,10 @@ export class RoomManager {
     if (room.aiTimerHandle) {
       clearTimeout(room.aiTimerHandle);
       room.aiTimerHandle = null;
+    }
+    if (room.autoStartTimerHandle) {
+      clearTimeout(room.autoStartTimerHandle);
+      room.autoStartTimerHandle = null;
     }
   }
 
@@ -494,6 +656,36 @@ export class RoomManager {
     return this.executeRoll(room, ref.playerId, false);
   }
 
+  finalizeFinishedMatch(room, finalState) {
+    room.status = 'FINISHED';
+    this.clearTimers(room);
+    room.turnDeadline = null;
+    const winner = finalState.players.find((p) => p.id === finalState.winnerId);
+    const durationSeconds = room.startedAt ? (Date.now() - room.startedAt) / 1000 : 0;
+    try {
+      recordMatchResult({
+        id: crypto.randomUUID(),
+        gameType: room.gameType || 'ludo',
+        mode: 'online',
+        roomCode: room.code,
+        winnerId: winner?.id,
+        winnerName: winner?.name,
+        winnerColor: winner?.color,
+        players: finalState.players.map((p) => ({
+          id: p.id,
+          name: p.name,
+          color: p.color,
+          avatar: p.avatar,
+          isAI: p.isAI,
+        })),
+        rankings: finalState.rankings,
+        durationSeconds,
+      });
+    } catch (err) {
+      console.error('Failed to record online match result:', err);
+    }
+  }
+
   executeRoll(room, playerId, autoPlayed = false) {
     if (room.actionLock) return { error: 'Action in progress' };
     room.actionLock = true;
@@ -505,18 +697,27 @@ export class RoomManager {
       }
 
       const diceValue = crypto.randomInt(1, 7);
-      const result = applyDiceRoll(state, playerIdx, diceValue);
+      const isSL = (room.gameType || 'ludo') === 'snake_ladders';
+      const result = isSL
+        ? applySnakeLaddersRoll(state, playerIdx, diceValue)
+        : applyDiceRoll(state, playerIdx, diceValue);
       if (result.error) return { error: result.error };
 
       room.gameState = result.state;
       result.event.autoPlayed = autoPlayed;
-      this.scheduleTurnTimer(room);
+
+      if (result.state.phase === 'FINISHED') {
+        this.finalizeFinishedMatch(room, result.state);
+      } else {
+        this.scheduleTurnTimer(room);
+      }
 
       this.io.to(room.code).emit('game:event', result.event);
       this.broadcastRoomState(room);
 
-      // If still AI's turn (rolled valid moves), trigger AI move
-      this.maybeTriggerAITurn(room);
+      if (result.state.phase !== 'FINISHED') {
+        this.maybeTriggerAITurn(room);
+      }
       return { ok: true, event: result.event };
     } finally {
       room.actionLock = false;
@@ -529,6 +730,9 @@ export class RoomManager {
     const room = this.rooms.get(ref.roomCode);
     if (!room || room.status !== 'PLAYING' || !room.gameState) {
       return { error: 'Game is not active' };
+    }
+    if ((room.gameType || 'ludo') !== 'ludo') {
+      return { error: 'Manual token selection is not used in Snake and Ladders' };
     }
     return this.executeMove(room, ref.playerId, Number(tokenIndex), false);
   }
@@ -550,32 +754,7 @@ export class RoomManager {
       result.event.autoPlayed = autoPlayed;
 
       if (result.state.phase === 'FINISHED') {
-        room.status = 'FINISHED';
-        this.clearTimers(room);
-        room.turnDeadline = null;
-        const winner = result.state.players.find((p) => p.id === result.state.winnerId);
-        const durationSeconds = room.startedAt ? (Date.now() - room.startedAt) / 1000 : 0;
-        try {
-          recordMatchResult({
-            id: crypto.randomUUID(),
-            mode: 'online',
-            roomCode: room.code,
-            winnerId: winner?.id,
-            winnerName: winner?.name,
-            winnerColor: winner?.color,
-            players: result.state.players.map((p) => ({
-              id: p.id,
-              name: p.name,
-              color: p.color,
-              avatar: p.avatar,
-              isAI: p.isAI,
-            })),
-            rankings: result.state.rankings,
-            durationSeconds,
-          });
-        } catch (err) {
-          console.error('Failed to record online match result:', err);
-        }
+        this.finalizeFinishedMatch(room, result.state);
       } else {
         this.scheduleTurnTimer(room);
       }
@@ -710,6 +889,7 @@ export class RoomManager {
       const host = room.players.find((p) => p.id === room.hostId);
       list.push({
         code: room.code,
+        gameType: room.gameType || 'ludo',
         name: room.name,
         isPrivate: room.isPrivate,
         status: room.status,

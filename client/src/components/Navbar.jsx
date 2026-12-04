@@ -13,6 +13,7 @@ import {
   WifiOff,
   LogIn,
   ShieldCheck,
+  GitFork,
 } from 'lucide-react';
 import { useSettings } from '../context/SettingsContext';
 import { useAuth } from '../context/AuthContext';
@@ -27,7 +28,19 @@ export default function Navbar({ screen, navigate }) {
 
   const navItems = [
     { id: 'home', label: 'Home', icon: Home },
-    { id: 'modes', label: 'Play', icon: Gamepad2 },
+    {
+      id: 'ludo-home',
+      label: 'Ludo',
+      icon: Gamepad2,
+      match: ['ludo-home', 'modes', 'create-room', 'join-room', 'lobby', 'board', 'result'],
+    },
+    {
+      id: 'sl-modes',
+      label: 'S&L',
+      fullLabel: 'Snake & Ladders',
+      icon: GitFork,
+      match: ['sl-modes', 'sl-lobby', 'sl-board', 'sl-result'],
+    },
     { id: 'history', label: 'History', icon: History },
     { id: 'profile', label: 'Profile', icon: User },
     { id: 'settings', label: 'Settings', icon: Settings },
@@ -64,19 +77,19 @@ export default function Navbar({ screen, navigate }) {
         <nav className="hidden md:flex items-center gap-1 bg-slate-100 dark:bg-slate-900/90 p-1 rounded-2xl border border-slate-200/70 dark:border-slate-800">
           {navItems.map((item) => {
             const Icon = item.icon;
-            const active = screen === item.id;
+            const active = item.match ? item.match.includes(screen) : screen === item.id;
             return (
               <button
                 key={item.id}
                 onClick={() => handleNav(item.id)}
-                className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-semibold transition-all cursor-pointer ${
+                className={`flex items-center gap-2 px-3 py-2 rounded-xl text-sm font-semibold transition-all cursor-pointer ${
                   active
                     ? 'bg-white dark:bg-slate-800 text-amber-600 dark:text-amber-400 shadow-sm'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 <Icon className="w-4 h-4" />
-                <span>{item.label}</span>
+                <span>{item.fullLabel || item.label}</span>
               </button>
             );
           })}
@@ -84,15 +97,27 @@ export default function Navbar({ screen, navigate }) {
 
         {/* Right Controls */}
         <div className="flex items-center gap-2">
-          {room && screen !== 'board' && screen !== 'lobby' && (
-            <button
-              onClick={() => handleNav(room.status === 'PLAYING' ? 'board' : 'lobby')}
-              className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 text-xs font-bold animate-pulse cursor-pointer"
-            >
-              <span className="w-2 h-2 rounded-full bg-emerald-500" />
-              Rejoin {room.code}
-            </button>
-          )}
+          {room &&
+            !['board', 'lobby', 'sl-board', 'sl-lobby'].includes(screen) && (
+              <button
+                onClick={() => {
+                  const isSLRoom = room.gameType === 'snake_ladders';
+                  const target =
+                    room.status === 'PLAYING'
+                      ? isSLRoom
+                        ? 'sl-board'
+                        : 'board'
+                      : isSLRoom
+                      ? 'sl-lobby'
+                      : 'lobby';
+                  handleNav(target);
+                }}
+                className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 text-xs font-bold animate-pulse cursor-pointer"
+              >
+                <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                Rejoin {room.code}
+              </button>
+            )}
 
           <div
             className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border ${
@@ -159,15 +184,15 @@ export default function Navbar({ screen, navigate }) {
       </div>
 
       {/* Mobile Bottom-Friendly Sub-Nav */}
-      <div className="flex md:hidden items-center justify-around border-t border-slate-200/70 dark:border-slate-800/70 px-2 py-1.5 bg-white/95 dark:bg-slate-950/95">
+      <div className="flex md:hidden items-center justify-between sm:justify-around border-t border-slate-200/70 dark:border-slate-800/70 px-1.5 sm:px-2 py-1.5 bg-white/95 dark:bg-slate-950/95">
         {navItems.map((item) => {
           const Icon = item.icon;
-          const active = screen === item.id;
+          const active = item.match ? item.match.includes(screen) : screen === item.id;
           return (
             <button
               key={item.id}
               onClick={() => handleNav(item.id)}
-              className={`flex flex-col items-center gap-0.5 px-2.5 py-1 rounded-xl text-[11px] font-semibold transition cursor-pointer ${
+              className={`flex flex-col items-center gap-0.5 px-1.5 sm:px-2.5 py-1 rounded-xl text-[10px] sm:text-[11px] font-semibold transition cursor-pointer ${
                 active
                   ? 'text-amber-500'
                   : 'text-slate-500 dark:text-slate-400'

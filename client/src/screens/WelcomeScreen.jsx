@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   Zap,
   Volume2,
+  ArrowLeft,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import AvatarBadge from '../components/AvatarBadge';
@@ -51,7 +52,24 @@ export default function WelcomeScreen({ navigate, onQuickSingle }) {
   ];
 
   return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-6 py-8 sm:py-12 space-y-12">
+    <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-10 space-y-10">
+      <div className="flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            soundManager.playClick();
+            navigate('home');
+          }}
+          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-amber-500/40 text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 transition cursor-pointer"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          <span>Back to All Games</span>
+        </button>
+        <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+          🎲 Ludo Arena
+        </span>
+      </div>
+
       {/* Hero Section */}
       <section className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 border border-white/10 p-6 sm:p-10 lg:p-14 text-white shadow-2xl">
         <div className="absolute -top-24 -right-24 w-72 h-72 rounded-full bg-amber-500/20 blur-3xl pointer-events-none" />

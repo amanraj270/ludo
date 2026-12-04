@@ -4,10 +4,13 @@ import { useSocket } from '../context/SocketContext';
 import { useAuth } from '../context/AuthContext';
 import { soundManager } from '../utils/soundManager';
 
-export default function CreateRoomScreen({ navigate }) {
+export default function CreateRoomScreen({ gameType = 'ludo', navigate }) {
   const { createRoom, connected } = useSocket();
   const { activePlayer } = useAuth();
-  const [roomName, setRoomName] = useState(`${activePlayer.displayName}'s Arena`);
+  const isSL = gameType === 'snake_ladders';
+  const [roomName, setRoomName] = useState(
+    `${activePlayer.displayName}'s ${isSL ? 'Snake & Ladders' : 'Arena'}`
+  );
   const [isPrivate, setIsPrivate] = useState(true);
   const [maxPlayers, setMaxPlayers] = useState(4);
   const [turnTimerSeconds, setTurnTimerSeconds] = useState(25);
@@ -20,8 +23,8 @@ export default function CreateRoomScreen({ navigate }) {
     setBusy(true);
     soundManager.playClick();
     try {
-      await createRoom({ roomName, isPrivate, maxPlayers, turnTimerSeconds });
-      navigate('lobby');
+      await createRoom({ gameType, roomName, isPrivate, maxPlayers, turnTimerSeconds });
+      navigate(isSL ? 'sl-lobby' : 'lobby');
     } catch (err) {
       setError(err.message || 'Could not create room');
     } finally {
@@ -34,15 +37,24 @@ export default function CreateRoomScreen({ navigate }) {
       <button
         onClick={() => {
           soundManager.playClick();
-          navigate('modes', { tab: 'online' });
+          navigate(isSL ? 'sl-modes' : 'modes', { tab: 'online' });
         }}
         className="inline-flex items-center gap-1.5 text-sm font-bold text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
       >
-        <ArrowLeft className="w-4 h-4" /> Back to Modes
+        <ArrowLeft className="w-4 h-4" /> Back to {isSL ? 'Snake & Ladders' : 'Modes'}
       </button>
 
       <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-6 sm:p-8 space-y-6">
         <div>
+          <span
+            className={`inline-block mb-2 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold uppercase tracking-wide ${
+              isSL
+                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+            }`}
+          >
+            {isSL ? '🐍🪜 Snake and Ladders' : '🎲 Ludo Royale'}
+          </span>
           <h1 className="font-display text-2xl sm:text-3xl font-black text-slate-900 dark:text-white">
             Create Online Room
           </h1>

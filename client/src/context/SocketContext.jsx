@@ -118,8 +118,9 @@ export function SocketProvider({ children }) {
     });
   }, []);
 
-  const createRoom = async ({ roomName, isPrivate, maxPlayers, turnTimerSeconds }) => {
+  const createRoom = async ({ gameType = 'ludo', roomName, isPrivate, maxPlayers, turnTimerSeconds }) => {
     const res = await emitWithAck('room:create', {
+      gameType,
       roomName,
       isPrivate,
       maxPlayers,
@@ -138,9 +139,29 @@ export function SocketProvider({ children }) {
     return res.room;
   };
 
-  const joinRoom = async (code) => {
+  const findRandomRoom = async ({ gameType = 'ludo', maxPlayers = 2, turnTimerSeconds = 25 }) => {
+    const res = await emitWithAck('room:find_random', {
+      gameType,
+      maxPlayers,
+      turnTimerSeconds,
+      player: {
+        id: activePlayer.id,
+        name: activePlayer.displayName,
+        avatar: activePlayer.avatar,
+      },
+    });
+    if (res.room) {
+      setRoom(res.room);
+      setChatMessages(res.room.chat || []);
+      localStorage.setItem(ACTIVE_ROOM_KEY, res.room.code);
+    }
+    return res;
+  };
+
+  const joinRoom = async (code, gameType = null) => {
     const res = await emitWithAck('room:join', {
       code,
+      gameType,
       player: {
         id: activePlayer.id,
         name: activePlayer.displayName,
@@ -174,12 +195,15 @@ export function SocketProvider({ children }) {
   const removePlayer = (playerId) => emitWithAck('room:remove_player', playerId);
   const startMatch = () => emitWithAck('room:start');
   const rematch = () => emitWithAck('room:rematch');
+  const restartMatch = () => emitWithAck('room:restart');
   const rollDice = () => emitWithAck('game:roll');
   const moveToken = (tokenIndex) => emitWithAck('game:move', tokenIndex);
 
-  const refreshPublicRooms = async () => {
+  const refreshPublicRooms = async (gameType = null) => {
     try {
-      const res = await emitWithAck('rooms:get_public');
+      const res = gameType
+        ? await emitWithAck('rooms:get_public', { gameType })
+        : await emitWithAck('rooms:get_public');
       if (res.rooms) setPublicRooms(res.rooms);
     } catch {
       // ignore if disconnected
@@ -204,6 +228,7 @@ export function SocketProvider({ children }) {
         lastGameEvent,
         emojiReactions,
         createRoom,
+        findRandomRoom,
         joinRoom,
         leaveRoom,
         switchColor,
@@ -212,6 +237,7 @@ export function SocketProvider({ children }) {
         removePlayer,
         startMatch,
         rematch,
+        restartMatch,
         rollDice,
         moveToken,
         refreshPublicRooms,

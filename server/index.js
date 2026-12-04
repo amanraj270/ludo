@@ -1121,12 +1121,13 @@ app.get('/api/history', (req, res) => {
 
 app.post('/api/history', (req, res) => {
   try {
-    const { mode, winnerId, winnerName, winnerColor, players, rankings, durationSeconds } = req.body || {};
+    const { gameType = 'ludo', mode, winnerId, winnerName, winnerColor, players, rankings, durationSeconds } = req.body || {};
     if (!mode || !Array.isArray(players) || !Array.isArray(rankings)) {
       return res.status(400).json({ error: 'Invalid match payload' });
     }
     const matchId = recordMatchResult({
       id: crypto.randomUUID(),
+      gameType,
       mode,
       winnerId,
       winnerName,
@@ -1142,8 +1143,9 @@ app.post('/api/history', (req, res) => {
   }
 });
 
-app.get('/api/rooms', (_req, res) => {
-  res.json({ rooms: roomManager.getPublicRooms() });
+app.get('/api/rooms', (req, res) => {
+  const gameType = req.query.gameType ? String(req.query.gameType) : null;
+  res.json({ rooms: roomManager.getPublicRooms(gameType) });
 });
 
 app.get('/api/rooms/:code', (req, res) => {
@@ -1155,6 +1157,7 @@ app.get('/api/rooms/:code', (req, res) => {
   res.json({
     exists: true,
     code: room.code,
+    gameType: room.gameType || 'ludo',
     name: room.name,
     status: room.status,
     playerCount: room.players.length,
@@ -2048,12 +2051,18 @@ io.on('connection', (socket) => {
     socket.leave('admin-monitoring');
   });
 
-  socket.on('rooms:get_public', (cb) => {
-    cb?.({ rooms: roomManager.getPublicRooms() });
+  socket.on('rooms:get_public', (arg1, arg2) => {
+    const cb = typeof arg1 === 'function' ? arg1 : arg2;
+    const opts = typeof arg1 === 'object' && arg1 ? arg1 : {};
+    cb?.({ rooms: roomManager.getPublicRooms(opts.gameType || null) });
   });
 
   socket.on('room:create', (payload, cb) => {
     cb?.(roomManager.createRoom(socket, payload || {}));
+  });
+
+  socket.on('room:find_random', (payload, cb) => {
+    cb?.(roomManager.findRandomRoom(socket, payload || {}));
   });
 
   socket.on('room:join', (payload, cb) => {
@@ -2087,6 +2096,10 @@ io.on('connection', (socket) => {
 
   socket.on('room:rematch', (cb) => {
     cb?.(roomManager.rematch(socket));
+  });
+
+  socket.on('room:restart', (cb) => {
+    cb?.(roomManager.restartMatch(socket));
   });
 
   socket.on('game:roll', (cb) => {
